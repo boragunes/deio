@@ -18,6 +18,10 @@ from .net import eVONet
 from .patchgraph import PatchGraph
 from .utils import Timer, flatmeshgrid
 
+import csv
+from pathlib import Path
+from pyparsing import Path
+
 mp.set_start_method("spawn", True)
 
 autocast = torch.amp.autocast
@@ -181,6 +185,20 @@ class DEIO:
         self.refTw = np.eye(4, 4)
         self.poses_save = []
         # Record poses
+        
+        
+        #---------- IMU bias logging ----------
+        # Set IMU_BIAS_LOG_FILE in cfg to control the output file.
+        # If set to "" or None, bias logging is disabled.
+        bias_log_file = getattr(self.cfg, "IMU_BIAS_LOG_FILE", "imu_biases.csv")
+        self.bias_log_path = Path(bias_log_file) if bias_log_file else None
+        self._bias_header_written = False
+        # --------------------------------------
+        # Factor error logging (visual / IMU / priors / marginalization)
+        factor_err_file = getattr(self.cfg, "FACTOR_ERROR_LOG_FILE", "factor_errors.csv")
+        self.factor_error_log_path = Path(factor_err_file) if factor_err_file else None
+        self._factor_error_header_written = False
+        # --------------------------------------
 
     # Used to set prior_factor_map
     def set_prior(self, t0, t1):
@@ -568,7 +586,7 @@ class DEIO:
         self.last_t0 = t0
         self.last_t1 = self.n
 
-    def __run_DBA(self, target, weight, lmbda, ii, jj, kk, t0, t1, eff_impl):
+    def __run_DBA(self, target, weight,target_s,weight_s, lmbda, ii, jj, kk, t0, t1, eff_impl):
         """Perform marginalization"""
         if self.last_t1 != t1 or self.last_t0 != t0:
             if self.last_t0 >= t0:
@@ -776,8 +794,8 @@ class DEIO:
         self.cur_kk = kk  # [active_index]
         self.cur_target = target  # [:,active_index]
         self.cur_weight = weight  # [:,active_index]
-        self.cur_target_s = target  # [:,active_index]
-        self.cur_weight_s = weight  # [:,active_index]
+        self.cur_target_s = target_s  # [:,active_index]
+        self.cur_weight_s = weight_s  # [:,active_index]
 
         # Next, start building visual constraint factors and put them into the gtsam graph
         H = torch.zeros(
@@ -813,15 +831,27 @@ class DEIO:
         )
 
         """ multi-sensor DBA iterations """
-        for iter in range(2):
-            if iter > 0:
+        h_symmetry = float("nan")
+        hg_symmetry = float("nan")
+        for iter_idx in range(5):
+            if iter_idx > 0:
                 self.cur_graph.resize(self.cur_graph.size() - 1)
                 # The size of the graph was originally 16, resized to 15
             bafactor.hessian(H, v)
+            try:
+                h_symmetry = float(torch.linalg.norm(H - H.T, ord="fro").item())
+            except Exception:
+                h_symmetry = float("nan")
             # camera frame
             Hgg = gtsam.BA2GTSAM(H, v, self.Tbc)
             Hg = Hgg[0 : (t1 - t0) * 6, 0 : (t1 - t0) * 6]
+            Hg = 0.5 * (Hg + Hg.T)
             vg = Hgg[0 : (t1 - t0) * 6, (t1 - t0) * 6]
+            try:
+                hg_symmetry = float(np.linalg.norm(Hg - Hg.T, ord="fro"))
+            except Exception:
+                hg_symmetry = float("nan")
+
 
             initial = gtsam.Values()
             for i in range(t0, t1):
@@ -842,9 +872,32 @@ class DEIO:
             optimizer = gtsam.LevenbergMarquardtOptimizer(
                 self.cur_graph, initial, params
             )
-            # Initialize gtsam optimizer
-            self.cur_result = optimizer.optimize()
-            # Optimize using gtsam
+
+            initial_error = None
+            try:
+                initial_error = float(self.cur_graph.error(initial))
+            except Exception:
+                initial_error = None
+
+            # Run optimization
+            opt_result = optimizer.optimize()
+
+            # If improvement is below threshold, revert to initial values
+            self.cur_result = opt_result
+            skip_retract = False
+            if initial_error is not None:
+                try:
+                    final_error = float(self.cur_graph.error(opt_result))
+                    improvement = initial_error - final_error
+                    thresh = float(getattr(self.cfg, "LM_IMPROVEMENT_THRESH", 0.001))
+                    #print(improvement,thresh)
+                    if improvement < thresh:
+                        # Revert result to initial values to effectively skip update
+                        self.cur_result = initial
+                        skip_retract = True
+                except Exception:
+                    # If error computation fails, keep optimized result
+                    pass
 
             # retraction and depth update
             for i in range(t0, t1):
@@ -858,8 +911,19 @@ class DEIO:
                 self.state.wTbs[i] = self.cur_result.atPose3(X(i))
             dx = torch.tensor(gtsam.GTSAM2BA(dx, self.Tbc))
             # Pose change
-            _ = bafactor.retract(dx)
+            if not skip_retract:
+                _ = bafactor.retract(dx)
             # ! (needs double check) Update pose and patch for the next iteration
+            # Detailed per-factor logging (before/after) for debugging/visualization
+            self._log_factor_errors_detailed(
+                initial,
+                self.cur_result,
+                t0,
+                t1,
+                h_symmetry_norm=h_symmetry,
+                hg_symmetry_norm=hg_symmetry,
+                iter_idx=iter_idx,
+            )
         del bafactor  # Release memory
 
     def update(self):
@@ -926,6 +990,8 @@ class DEIO:
                         t0 = max(t0, 1)
                         full_target = self.pg.target
                         full_weight = self.pg.weight
+                        full_target_s = self.pg.target_s
+                        full_weight_s = self.pg.weight_s
                         full_ii = self.pg.ii
                         full_jj = self.pg.jj
                         full_kk = self.pg.kk
@@ -933,6 +999,8 @@ class DEIO:
                     self.__run_DBA(
                         target=full_target,
                         weight=full_weight,
+                        target_s=full_target_s,
+                        weight_s=full_weight_s,
                         lmbda=lmbda,
                         ii=full_ii,
                         jj=full_jj,
@@ -1523,6 +1591,8 @@ class DEIO:
                 [cur_t, ppp[0], ppp[1], ppp[2], qqq[0], qqq[1], qqq[2], qqq[3]]
             )
             # Save the current pose to the list, #x,y,z xyzw
+            # save the bias state.
+            self._log_bias_state(self.t1 - 1, float(cur_t))
 
         self.keyframe()
         # Keyframe management
@@ -1658,6 +1728,420 @@ class DEIO:
         if self.cfg.CLASSIC_LOOP_CLOSURE:
             self.long_term_lc.attempt_loop_closure(self.n)
             self.long_term_lc.lc_callback()
+            
+    def _init_patch_depth_logging(self):
+        self.enable_patch_depth_logging = bool(
+            getattr(self.cfg, "LOG_PATCH_DEPTHS", False)
+        )
+        self.patch_depth_log_path = None
+        self.patch_depth_index_filter = set()
+        self.patch_depth_coord_filter = []
+        self.patch_depth_pixel_tol = float(
+            getattr(self.cfg, "PATCH_DEPTH_PIXEL_TOL", 2.0)
+        )
+        self._patch_depth_header_written = False
+
+        if not self.enable_patch_depth_logging:
+            return
+
+        log_file = getattr(self.cfg, "PATCH_DEPTH_LOG_FILE", "") or "patch_depths.csv"
+        self.patch_depth_log_path = Path(log_file)
+
+        valid_ids = set()
+        for idx in getattr(self.cfg, "PATCH_DEPTH_FILTER_IDS", []):
+            try:
+                val = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= val < self.M:
+                valid_ids.add(val)
+        self.patch_depth_index_filter = valid_ids
+
+        coord_filters = []
+        for entry in getattr(self.cfg, "PATCH_DEPTH_FILTER_PIXELS", []):
+            if isinstance(entry, dict):
+                if "x" in entry and "y" in entry:
+                    coord_filters.append((float(entry["x"]), float(entry["y"])))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                coord_filters.append((float(entry[0]), float(entry[1])))
+        self.patch_depth_coord_filter = coord_filters
+
+    def _frame_timestamp(self, frame_idx):
+        if frame_idx < 0 or frame_idx >= self.n:
+            return None
+        stamp_idx = int(self.pg.tstamps_[frame_idx].item())
+        if 0 <= stamp_idx < len(self.tlist):
+            return float(self.tlist[stamp_idx])
+        return None
+
+    def _should_log_patch(self, local_idx, x_px, y_px):
+        if self.patch_depth_index_filter and local_idx not in self.patch_depth_index_filter:
+            return False
+
+        if self.patch_depth_coord_filter:
+            tol_sq = self.patch_depth_pixel_tol * self.patch_depth_pixel_tol
+            for cx, cy in self.patch_depth_coord_filter:
+                dx = x_px - cx
+                dy = y_px - cy
+                if dx * dx + dy * dy <= tol_sq:
+                    return True
+            return False
+
+        return True
+
+    def _write_patch_depth_rows(self, rows):
+        if not rows or self.patch_depth_log_path is None:
+            return
+
+        path = self.patch_depth_log_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = (not self._patch_depth_header_written) or (not path.exists())
+
+        with path.open("a", newline="") as handle:
+            writer = csv.writer(handle)
+            if write_header:
+                writer.writerow(
+                    [
+                        "timestamp",
+                        "frame_graph_idx",
+                        "stamp_idx",
+                        "patch_local_idx",
+                        "x_feat",
+                        "y_feat",
+                        "x_px",
+                        "y_px",
+                        "inv_depth",
+                        "depth",
+                    ]
+                )
+                self._patch_depth_header_written = True
+
+            writer.writerows(rows)
+            
+    def _maybe_log_patch_depths(self, frame_idx, timestamp=None):
+        if not self.enable_patch_depth_logging or self.n == 0:
+            return
+
+        if frame_idx < 0 or frame_idx >= self.n:
+            return
+
+        if timestamp is None:
+            timestamp = self._frame_timestamp(frame_idx)
+
+        if timestamp is None:
+            return
+
+        center = self.P // 2
+        patch_center = (
+            self.pg.patches_[frame_idx, :, :, center, center].detach().cpu()
+        )
+        coords = patch_center[:, :2]
+        inv_depths = patch_center[:, 2]
+        stamp_idx = int(self.pg.tstamps_[frame_idx].item())
+
+        rows = []
+        res = float(self.RES)
+        for local_idx in range(coords.shape[0]):
+            x_feat = float(coords[local_idx, 0])
+            y_feat = float(coords[local_idx, 1])
+            x_px = x_feat * res
+            y_px = y_feat * res
+
+            if not self._should_log_patch(local_idx, x_px, y_px):
+                continue
+
+            inv_depth_val = float(inv_depths[local_idx])
+            depth_val = ""
+            if math.isfinite(inv_depth_val) and abs(inv_depth_val) > 1e-6:
+                depth_val = 1.0 / inv_depth_val
+
+            rows.append(
+                [
+                    timestamp,
+                    frame_idx,
+                    stamp_idx,
+                    local_idx,
+                    x_feat,
+                    y_feat,
+                    x_px,
+                    y_px,
+                    inv_depth_val,
+                    depth_val,
+                ]
+            )
+
+        self._write_patch_depth_rows(rows)
+        
+    def _log_bias_state(self, frame_idx, timestamp):
+        """
+        Log current accelerometer and gyroscope biases for the given frame.
+
+        Parameters
+        ----------
+        frame_idx : int
+            Index in pose / bias arrays (0-based).
+        timestamp : float
+            Timestamp (same units as self.tlist, e.g. seconds).
+        """
+        # Logging can be disabled by setting IMU_BIAS_LOG_FILE = "" in cfg.
+        if self.bias_log_path is None:
+            return
+
+        # Safety checks
+        if frame_idx < 0:
+            return
+        if not hasattr(self.state, "bs") or frame_idx >= len(self.state.bs):
+            return
+
+        bias = self.state.bs[frame_idx]
+        if bias is None:
+            return
+
+        # Extract accel / gyro biases from gtsam.imuBias.ConstantBias
+        try:
+            acc = bias.accelerometer()
+            gyro = bias.gyroscope()
+            acc_vec = np.array([acc.x(), acc.y(), acc.z()], dtype=float)
+            gyro_vec = np.array([gyro.x(), gyro.y(), gyro.z()], dtype=float)
+        except AttributeError:
+            # Fallback: use 6D vector ordering [ax, ay, az, gx, gy, gz]
+            vec = np.array(bias.vector(), dtype=float).reshape(-1)
+            acc_vec = vec[:3]
+            gyro_vec = vec[3:6]
+
+        bg_norm = float(np.linalg.norm(gyro_vec))
+        ba_norm = float(np.linalg.norm(acc_vec))
+
+        # Frame's index into tlist (same convention as pose logging)
+        stamp_idx = -1
+        try:
+            if 0 <= frame_idx < len(self.pg.tstamps_):
+                stamp_idx = int(self.pg.tstamps_[frame_idx].item())
+        except Exception:
+            stamp_idx = -1
+
+        row = [
+            float(timestamp),          # timestamp
+            int(frame_idx),            # frame_idx (graph state index)
+            int(stamp_idx),            # index into tlist (if valid)
+            gyro_vec[0], gyro_vec[1], gyro_vec[2], bg_norm,
+            acc_vec[0], acc_vec[1], acc_vec[2], ba_norm,
+        ]
+
+        path = self.bias_log_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        write_header = (not self._bias_header_written) or (not path.exists())
+        with path.open("a", newline="") as handle:
+            writer = csv.writer(handle)
+            if write_header:
+                writer.writerow(
+                    [
+                        "timestamp",
+                        "frame_idx",
+                        "stamp_idx",
+                        "bg_x",
+                        "bg_y",
+                        "bg_z",
+                        "bg_norm",
+                        "ba_x",
+                        "ba_y",
+                        "ba_z",
+                        "ba_norm",
+                    ]
+                )
+                self._bias_header_written = True
+
+            writer.writerow(row)
+            
+    def _log_factor_errors(self, values, t0: int, t1: int):
+        """Aggregate factor errors by type and append to CSV for debugging."""
+        if self.factor_error_log_path is None:
+            return
+        if values is None or self.cur_graph is None:
+            return
+
+        totals = {"visual": 0.0, "imu": 0.0, "prior": 0.0, "marginal": 0.0, "other": 0.0}
+        counts = {k: 0 for k in totals}
+
+        for idx in range(int(self.cur_graph.size())):
+            factor = self.cur_graph.at(idx)
+            try:
+                err_val = float(factor.error(values))
+            except Exception:
+                continue
+
+            if isinstance(factor, gtsam.gtsam.CombinedImuFactor):
+                cat = "imu"
+            elif isinstance(factor, gtsam.PriorFactorPose3) or isinstance(
+                factor, gtsam.PriorFactorConstantBias
+            ):
+                cat = "prior"
+            elif isinstance(factor, gtsam.LinearContainerFactor):
+                # LinearContainerFactor is used for visual Hessian and marginalized priors
+                cat = "marginal" if self.marg_factor is not None and factor.equals(self.marg_factor) else "visual"
+            else:
+                cat = "other"
+
+            totals[cat] += err_val
+            counts[cat] += 1
+
+        total_err = sum(totals.values())
+        total_count = sum(counts.values())
+
+        try:
+            ts_idx = int(self.pg.tstamps_[t1 - 1].item()) if t1 > 0 else -1
+            timestamp = float(self.tlist[ts_idx]) if 0 <= ts_idx < len(self.tlist) else float("nan")
+        except Exception:
+            timestamp = float("nan")
+
+        path = self.factor_error_log_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = (not self._factor_error_header_written) or (not path.exists())
+        with path.open("a", newline="") as handle:
+            writer = csv.writer(handle)
+            if write_header:
+                writer.writerow(
+                    [
+                        "timestamp",
+                        "t0",
+                        "t1",
+                        "visual_error",
+                        "visual_count",
+                        "imu_error",
+                        "imu_count",
+                        "prior_error",
+                        "prior_count",
+                        "marginal_error",
+                        "marginal_count",
+                        "other_error",
+                        "other_count",
+                        "total_error",
+                        "total_count",
+                    ]
+                )
+                self._factor_error_header_written = True
+
+            writer.writerow(
+                [
+                    timestamp,
+                    int(t0),
+                    int(t1),
+                    totals["visual"],
+                    counts["visual"],
+                    totals["imu"],
+                    counts["imu"],
+                    totals["prior"],
+                    counts["prior"],
+                    totals["marginal"],
+                    counts["marginal"],
+                    totals["other"],
+                    counts["other"],
+                    total_err,
+                    total_count,
+                ]               
+            )
+
+    def _log_factor_errors_detailed(
+        self,
+        initial: gtsam.Values,
+        result: gtsam.Values,
+        t0: int,
+        t1: int,
+        h_symmetry_norm: float | None = None,
+        hg_symmetry_norm: float | None = None,
+        iter_idx: int | None = None,
+    ):
+        """Write per-factor errors (before/after) and step norms to CSV (with iteration index)."""
+        if self.factor_error_log_path is None:
+            return
+        if initial is None or result is None or self.cur_graph is None:
+            return
+
+        try:
+            total_before = float(self.cur_graph.error(initial))
+        except Exception:
+            total_before = float("nan")
+        try:
+            total_after = float(self.cur_graph.error(result))
+        except Exception:
+            total_after = float("nan")
+
+        # max norm of pose updates
+        step_norm = float("nan")
+        norms = []
+        for i in range(t0, t1):
+            try:
+                xi = gtsam.Pose3.Logmap(initial.atPose3(X(i)).inverse() * result.atPose3(X(i)))
+                norms.append(np.linalg.norm(xi))
+            except Exception:
+                continue
+        if norms:
+            step_norm = float(max(norms))
+
+        try:
+            ts_idx = int(self.pg.tstamps_[t1 - 1].item()) if t1 > 0 else -1
+            timestamp = float(self.tlist[ts_idx]) if 0 <= ts_idx < len(self.tlist) else float("nan")
+        except Exception:
+            timestamp = float("nan")
+
+        h_val = float(h_symmetry_norm) if h_symmetry_norm is not None else float("nan")
+        sym_val = float(hg_symmetry_norm) if hg_symmetry_norm is not None else float("nan")
+        iter_val = float(iter_idx) if iter_idx is not None else float("nan")
+
+        path = self.factor_error_log_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = (not self._factor_error_header_written) or (not path.exists())
+        with path.open("a", newline="") as handle:
+            writer = csv.writer(handle)
+            if write_header:
+                writer.writerow(
+                    [
+                        "timestamp",
+                        "t0",
+                        "t1",
+                        "iter_idx",
+                        "factor_idx",
+                        "factor_type",
+                        "error_before",
+                        "error_after",
+                        "total_before",
+                        "total_after",
+                        "step_norm_max",
+                        "h_symmetry_norm",
+                        "hg_symmetry_norm",
+                    ]
+                )
+                self._factor_error_header_written = True
+
+            for f_i in range(int(self.cur_graph.size())):
+                f = self.cur_graph.at(f_i)
+                try:
+                    err_before = float(f.error(initial))
+                except Exception:
+                    err_before = float("nan")
+                try:
+                    err_after = float(f.error(result))
+                except Exception:
+                    err_after = float("nan")
+
+                writer.writerow(
+                    [
+                        timestamp,
+                        int(t0),
+                        int(t1),
+                        iter_val,
+                        int(f_i),
+                        type(f).__name__,
+                        err_before,
+                        err_after,
+                        total_before,
+                        total_after,
+                        step_norm,
+                        h_val,
+                        sym_val,
+                    ]
+                )
 
     def normalize_voxel(self, image):
         image = image[None, None]
@@ -1738,14 +2222,16 @@ class DEIO:
             # hack for MVSEC, FPV,...
 
         return image
+    
 
 
 def CustomHessianFactor(values: gtsam.Values, H: np.ndarray, v: np.ndarray):
     info_expand = np.zeros([H.shape[0] + 1, H.shape[1] + 1])
     info_expand[0:-1, 0:-1] = H
     info_expand[0:-1, -1] = v
-    # This is meaningless.
-    info_expand[-1, -1] = 0.0
+
+    info_expand[-1, -1] = np.matmul(v.T, np.matmul(np.linalg.inv(H), v))
     h_f = gtsam.HessianFactor(values.keys(), [6] * len(values.keys()), info_expand)
     l_c = gtsam.LinearContainerFactor(h_f, values)
     return l_c
+
