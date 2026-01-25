@@ -312,6 +312,48 @@ class DEIO:
 
         t0, dP = self.pg.delta[t]
         return dP * self.get_pose(t0)
+    
+    def get_current_trajectory(self):
+        """Get current trajectory estimate without running terminate/final optimization.
+        Returns poses and timestamps for all frames processed so far."""
+        if self.n < 2:
+            return None, None
+        
+        try:
+            # Simply return the keyframe poses we have
+            # Get poses directly from pg.poses_ for keyframes
+            n_poses = min(self.n, len(self.tlist))
+            if n_poses < 2:
+                return None, None
+            
+            # Collect keyframe poses
+            poses_list = []
+            for i in range(n_poses):
+                poses_list.append(SE3(self.pg.poses_[i]))
+            
+            poses = lietorch.stack(poses_list, dim=0)
+            poses = poses.inv().data.cpu().numpy()
+            
+            # Get timestamps for keyframes
+            tstamps = []
+            for i in range(n_poses):
+                frame_idx = self.pg.tstamps_[i]
+                if isinstance(frame_idx, torch.Tensor):
+                    frame_idx = frame_idx.item()
+                if frame_idx < len(self.tlist):
+                    tstamps.append(self.tlist[frame_idx])
+                else:
+                    tstamps.append(float(frame_idx))  # Fallback
+            
+            tstamps = np.array(tstamps, dtype=np.float64)
+            
+            return poses, tstamps
+        except Exception as e:
+            print(f"get_current_trajectory error: {e}")
+            import traceback
+            traceback.print_exc()
+            return None, None
+
 
     def terminate(self):
         if self.cfg.CLASSIC_LOOP_CLOSURE:
@@ -872,32 +914,7 @@ class DEIO:
             optimizer = gtsam.LevenbergMarquardtOptimizer(
                 self.cur_graph, initial, params
             )
-
-            initial_error = None
-            try:
-                initial_error = float(self.cur_graph.error(initial))
-            except Exception:
-                initial_error = None
-
-            # Run optimization
-            opt_result = optimizer.optimize()
-
-            # If improvement is below threshold, revert to initial values
-            self.cur_result = opt_result
-            skip_retract = False
-            if initial_error is not None:
-                try:
-                    final_error = float(self.cur_graph.error(opt_result))
-                    improvement = initial_error - final_error
-                    thresh = float(getattr(self.cfg, "LM_IMPROVEMENT_THRESH", 0.001))
-                    #print(improvement,thresh)
-                    if improvement < thresh:
-                        # Revert result to initial values to effectively skip update
-                        self.cur_result = initial
-                        skip_retract = True
-                except Exception:
-                    # If error computation fails, keep optimized result
-                    pass
+            self.cur_result = optimizer.optimize()
 
             # retraction and depth update
             for i in range(t0, t1):
@@ -911,8 +928,7 @@ class DEIO:
                 self.state.wTbs[i] = self.cur_result.atPose3(X(i))
             dx = torch.tensor(gtsam.GTSAM2BA(dx, self.Tbc))
             # Pose change
-            if not skip_retract:
-                _ = bafactor.retract(dx)
+            _ = bafactor.retract(dx)
             # ! (needs double check) Update pose and patch for the next iteration
             # Detailed per-factor logging (before/after) for debugging/visualization
             self._log_factor_errors_detailed(
@@ -1198,137 +1214,75 @@ class DEIO:
         # Flag for completion of initialization
         self.is_initialized = True
 
-    def VisualIMUAlignment(self, t0, t1, ignore_lever, disable_scale=True):
-        poses = SE3(self.pg.poses_)
-        wTcs = poses.inv().matrix().cpu().numpy()
+    def VisualIMUAlignment(self, t0, t1, ignore_lever, disable_scale=False):
+        
+        if not self.stereo:
+            poses = SE3(self.pg.poses_)
+            wTcs = poses.inv().matrix().cpu().numpy()
 
-        if not ignore_lever:
-            wTbs = np.matmul(wTcs, self.Tbc.inverse().matrix())
-        else:
-            T_tmp = self.Tbc.inverse().matrix()
-            T_tmp[0:3, 3] = 0.0
-            wTbs = np.matmul(wTcs, T_tmp)
-        cost = 0.0
+            if not ignore_lever:
+                wTbs = np.matmul(wTcs, self.Tbc.inverse().matrix())
+            else:
+                T_tmp = self.Tbc.inverse().matrix()
+                T_tmp[0:3, 3] = 0.0
+                wTbs = np.matmul(wTcs, T_tmp)
+            cost = 0.0
 
-        # solveGyroscopeBias
-        A = np.zeros([3, 3])
-        b = np.zeros(3)
-        H1 = np.zeros([15, 6], order="F", dtype=np.float64)
-        H2 = np.zeros([15, 3], order="F", dtype=np.float64)
-        H3 = np.zeros([15, 6], order="F", dtype=np.float64)
-        H4 = np.zeros([15, 3], order="F", dtype=np.float64)
-        H5 = np.zeros([15, 6], order="F", dtype=np.float64)
-        # navstate wrt. bias
-        H6 = np.zeros([15, 6], order="F", dtype=np.float64)
-        for i in range(t0, t1 - 1):
-            pose_i = gtsam.Pose3(wTbs[i])
-            pose_j = gtsam.Pose3(wTbs[i + 1])
-            # Rij = np.matmul(pose_i.rotation().matrix().T, pose_j.rotation().matrix())
-            imu_factor = gtsam.gtsam.CombinedImuFactor(
-                0, 1, 2, 3, 4, 5, self.state.preintegrations[i]
-            )
-            err = imu_factor.evaluateErrorCustom(
-                pose_i,
-                self.state.vs[i],
-                pose_j,
-                self.state.vs[i + 1],
-                self.state.bs[i],
-                self.state.bs[i + 1],
-                H1,
-                H2,
-                H3,
-                H4,
-                H5,
-                H6,
-            )
-            tmp_A = H5[0:3, 3:6]
-            tmp_b = err[0:3]
-            cost += np.dot(tmp_b, tmp_b)
-            A += np.matmul(tmp_A.T, tmp_A)
-            b += np.matmul(tmp_A.T, tmp_b)
-        bg = -np.matmul(np.linalg.inv(A), b)
+            # solveGyroscopeBias
+            A = np.zeros([3, 3])
+            b = np.zeros(3)
+            H1 = np.zeros([15, 6], order="F", dtype=np.float64)
+            H2 = np.zeros([15, 3], order="F", dtype=np.float64)
+            H3 = np.zeros([15, 6], order="F", dtype=np.float64)
+            H4 = np.zeros([15, 3], order="F", dtype=np.float64)
+            H5 = np.zeros([15, 6], order="F", dtype=np.float64)
+            # navstate wrt. bias
+            H6 = np.zeros([15, 6], order="F", dtype=np.float64)
+            for i in range(t0, t1 - 1):
+                pose_i = gtsam.Pose3(wTbs[i])
+                pose_j = gtsam.Pose3(wTbs[i + 1])
+                # Rij = np.matmul(pose_i.rotation().matrix().T, pose_j.rotation().matrix())
+                imu_factor = gtsam.gtsam.CombinedImuFactor(
+                    0, 1, 2, 3, 4, 5, self.state.preintegrations[i]
+                )
+                err = imu_factor.evaluateErrorCustom(
+                    pose_i,
+                    self.state.vs[i],
+                    pose_j,
+                    self.state.vs[i + 1],
+                    self.state.bs[i],
+                    self.state.bs[i + 1],
+                    H1,
+                    H2,
+                    H3,
+                    H4,
+                    H5,
+                    H6,
+                )
+                tmp_A = H5[0:3, 3:6]
+                tmp_b = err[0:3]
+                cost += np.dot(tmp_b, tmp_b)
+                A += np.matmul(tmp_A.T, tmp_A)
+                b += np.matmul(tmp_A.T, tmp_b)
+            bg = -np.matmul(np.linalg.inv(A), b)
 
-        for i in range(0, t1 - 1):
-            pim = gtsam.PreintegratedCombinedMeasurements(
-                self.state.params,
-                gtsam.imuBias.ConstantBias(np.array([0.0, 0.0, 0.0]), bg),
-            )
-            for iii in range(len(self.state.preintegrations_meas[i])):
-                dd = self.state.preintegrations_meas[i][iii]
-                if dd[2] > 0:
-                    pim.integrateMeasurement(dd[0], dd[1], dd[2])
-            self.state.preintegrations[i] = pim
-            self.state.bs[i] = gtsam.imuBias.ConstantBias(np.array([0.0, 0.0, 0.0]), bg)
+            for i in range(0, t1 - 1):
+                pim = gtsam.PreintegratedCombinedMeasurements(
+                    self.state.params,
+                    gtsam.imuBias.ConstantBias(np.array([0.0, 0.0, 0.0]), bg),
+                )
+                for iii in range(len(self.state.preintegrations_meas[i])):
+                    dd = self.state.preintegrations_meas[i][iii]
+                    if dd[2] > 0:
+                        pim.integrateMeasurement(dd[0], dd[1], dd[2])
+                self.state.preintegrations[i] = pim
+                self.state.bs[i] = gtsam.imuBias.ConstantBias(np.array([0.0, 0.0, 0.0]), bg)
 
-        # linearAlignment
-        all_frame_count = t1 - t0
-        n_state = all_frame_count * 3 + 3 + 1
-        A = np.zeros([n_state, n_state])
-        b = np.zeros(n_state)
-        i_count = 0
-        for i in range(t0, t1 - 1):
-            pose_i = gtsam.Pose3(wTbs[i])
-            pose_j = gtsam.Pose3(wTbs[i + 1])
-            R_i = pose_i.rotation().matrix()
-            t_i = pose_i.translation()
-            R_j = pose_j.rotation().matrix()
-            t_j = pose_j.translation()
-            pim = self.state.preintegrations[i]
-            # tic = self.Tbc.translation()
-
-            tmp_A = np.zeros([6, 10])
-            tmp_b = np.zeros(6)
-            dt = pim.deltaTij()
-            tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
-            tmp_A[0:3, 6:9] = R_i.T * dt * dt / 2
-            tmp_A[0:3, 9] = np.matmul(R_i.T, t_j - t_i) / 100.0
-            tmp_b[0:3] = pim.deltaPij()
-            tmp_A[3:6, 0:3] = -np.eye(3, 3)
-            tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
-            tmp_A[3:6, 6:9] = R_i.T * dt
-            tmp_b[3:6] = pim.deltaVij()
-
-            r_A = np.matmul(tmp_A.T, tmp_A)
-            r_b = np.matmul(tmp_A.T, tmp_b)
-
-            A[i_count * 3 : i_count * 3 + 6, i_count * 3 : i_count * 3 + 6] += r_A[
-                0:6, 0:6
-            ]
-            b[i_count * 3 : i_count * 3 + 6] += r_b[0:6]
-            A[-4:, -4:] += r_A[-4:, -4:]
-            b[-4:] += r_b[-4:]
-
-            A[i_count * 3 : i_count * 3 + 6, n_state - 4 :] += r_A[0:6, -4:]
-            A[n_state - 4 :, i_count * 3 : i_count * 3 + 6] += r_A[-4:, 0:6]
-            i_count += 1
-
-        A = A * 1000.0
-        b = b * 1000.0
-        x = np.matmul(np.linalg.inv(A), b)
-        s = x[n_state - 1] / 100.0
-
-        g = x[-4:-1]
-
-        # RefineGravity
-        g0 = g / np.linalg.norm(g) * 9.81
-        # lx = np.zeros(3)
-        # ly = np.zeros(3)
-        n_state = all_frame_count * 3 + 2 + 1
-        A = np.zeros([n_state, n_state])
-        b = np.zeros(n_state)
-
-        for k in range(4):
-            aa = g / np.linalg.norm(g)
-            tmp = np.array([0.0, 0.0, 1.0])
-
-            bb = tmp - np.dot(aa, tmp) * aa
-            bb /= np.linalg.norm(bb)
-            cc = np.cross(aa, bb)
-            bc = np.zeros([3, 2])
-            bc[0:3, 0] = bb
-            bc[0:3, 1] = cc
-            lxly = bc
-
+            # linearAlignment
+            all_frame_count = t1 - t0
+            n_state = all_frame_count * 3 + 3 + 1
+            A = np.zeros([n_state, n_state])
+            b = np.zeros(n_state)
             i_count = 0
             for i in range(t0, t1 - 1):
                 pose_i = gtsam.Pose3(wTbs[i])
@@ -1337,20 +1291,256 @@ class DEIO:
                 t_i = pose_i.translation()
                 R_j = pose_j.rotation().matrix()
                 t_j = pose_j.translation()
+                pim = self.state.preintegrations[i]
+                # tic = self.Tbc.translation()
+
+                tmp_A = np.zeros([6, 10])
+                tmp_b = np.zeros(6)
+                dt = pim.deltaTij()
+                tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
+                tmp_A[0:3, 6:9] = R_i.T * dt * dt / 2
+                tmp_A[0:3, 9] = np.matmul(R_i.T, t_j - t_i) / 100.0
+                tmp_b[0:3] = pim.deltaPij()
+                tmp_A[3:6, 0:3] = -np.eye(3, 3)
+                tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
+                tmp_A[3:6, 6:9] = R_i.T * dt
+                tmp_b[3:6] = pim.deltaVij()
+
+                r_A = np.matmul(tmp_A.T, tmp_A)
+                r_b = np.matmul(tmp_A.T, tmp_b)
+
+                A[i_count * 3 : i_count * 3 + 6, i_count * 3 : i_count * 3 + 6] += r_A[
+                    0:6, 0:6
+                ]
+                b[i_count * 3 : i_count * 3 + 6] += r_b[0:6]
+                A[-4:, -4:] += r_A[-4:, -4:]
+                b[-4:] += r_b[-4:]
+
+                A[i_count * 3 : i_count * 3 + 6, n_state - 4 :] += r_A[0:6, -4:]
+                A[n_state - 4 :, i_count * 3 : i_count * 3 + 6] += r_A[-4:, 0:6]
+                i_count += 1
+
+            A = A * 1000.0
+            b = b * 1000.0
+            x = np.matmul(np.linalg.inv(A), b)
+            s = x[n_state - 1] / 100.0
+
+            g = x[-4:-1]
+
+            # RefineGravity
+            g0 = g / np.linalg.norm(g) * 9.81
+            # lx = np.zeros(3)
+            # ly = np.zeros(3)
+            n_state = all_frame_count * 3 + 2 + 1
+            A = np.zeros([n_state, n_state])
+            b = np.zeros(n_state)
+
+            for k in range(4):
+                aa = g / np.linalg.norm(g)
+                tmp = np.array([0.0, 0.0, 1.0])
+
+                bb = tmp - np.dot(aa, tmp) * aa
+                bb /= np.linalg.norm(bb)
+                cc = np.cross(aa, bb)
+                bc = np.zeros([3, 2])
+                bc[0:3, 0] = bb
+                bc[0:3, 1] = cc
+                lxly = bc
+
+                i_count = 0
+                for i in range(t0, t1 - 1):
+                    pose_i = gtsam.Pose3(wTbs[i])
+                    pose_j = gtsam.Pose3(wTbs[i + 1])
+                    R_i = pose_i.rotation().matrix()
+                    t_i = pose_i.translation()
+                    R_j = pose_j.rotation().matrix()
+                    t_j = pose_j.translation()
+                    tmp_A = np.zeros([6, 9])
+                    tmp_b = np.zeros(6)
+                    pim = self.state.preintegrations[i]
+                    dt = pim.deltaTij()
+
+                    tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
+                    tmp_A[0:3, 6:8] = np.matmul(R_i.T, lxly) * dt * dt / 2
+                    tmp_A[0:3, 8] = np.matmul(R_i.T, t_j - t_i) / 100.0
+                    tmp_b[0:3] = pim.deltaPij() - np.matmul(R_i.T, g0) * dt * dt / 2
+
+                    tmp_A[3:6, 0:3] = -np.eye(3)
+                    tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
+                    tmp_A[3:6, 6:8] = np.matmul(R_i.T, lxly) * dt
+                    tmp_b[3:6] = pim.deltaVij() - np.matmul(R_i.T, g0) * dt
+
+                    r_A = np.matmul(tmp_A.T, tmp_A)
+                    r_b = np.matmul(tmp_A.T, tmp_b)
+
+                    A[i_count * 3 : i_count * 3 + 6, i_count * 3 : i_count * 3 + 6] += r_A[
+                        0:6, 0:6
+                    ]
+                    b[i_count * 3 : i_count * 3 + 6] += r_b[0:6]
+                    A[-3:, -3:] += r_A[-3:, -3:]
+                    b[-3:] += r_b[-3:]
+
+                    A[i_count * 3 : i_count * 3 + 6, n_state - 3 :] += r_A[0:6, -3:]
+                    A[n_state - 3 :, i_count * 3 : i_count * 3 + 6] += r_A[-3:, 0:6]
+                    i_count += 1
+
+                A = A * 1000.0
+                b = b * 1000.0
+                x = np.matmul(np.linalg.inv(A), b)
+                dg = x[-3:-1]
+                g0 = g0 + np.matmul(lxly, dg)
+                g0 = g0 / np.linalg.norm(g0) * 9.81
+                s = x[-1] / 100.0
+
+            if disable_scale:
+                s = 1.0
+
+            # print('g,s:',g,s)
+            print(f"\033[31m the calculate g {g} and scaler {s} \033[0m ")
+            if math.fabs(np.linalg.norm(g) - 9.81) < 0.5 and s > 0:
+                print("V-I successfully initialized!")
+
+            # visualInitialAlign
+            wTbs[:, 0:3, 3] *= s  # !!!!!!!!!!!!!!!!!!!!!!!!
+            for i in range(0, t1 - t0):
+                self.state.vs[i + t0] = np.matmul(
+                    wTbs[i + t0, 0:3, 0:3], x[i * 3 : i * 3 + 3]
+                )
+
+            # g2R
+            ng1 = g0 / np.linalg.norm(g0)
+            ng2 = np.array([0, 0, 1.0])
+            R0 = trans.FromTwoVectors(ng1, ng2)
+            yaw = trans.R2ypr(R0)[0]
+            R0 = np.matmul(trans.ypr2R(np.array([-yaw, 0, 0])), R0)
+
+            # align for visualization
+            # ppp = np.matmul(R0, wTbs[t1 - 1, 0:3, 3])
+            # RRR = np.matmul(R0, wTbs[t1 - 1, 0:3, 0:3])
+
+            g = np.matmul(R0, g0)
+            for i in range(0, t1):
+                wTbs[i, 0:3, 3] = np.matmul(R0, wTbs[i, 0:3, 3])
+                wTbs[i, 0:3, 0:3] = np.matmul(R0, wTbs[i, 0:3, 0:3])
+                self.state.vs[i] = np.matmul(R0, self.state.vs[i])
+                self.state.wTbs[i] = gtsam.Pose3(wTbs[i])
+
+            self.vi_init_t1 = t1
+            self.vi_init_time = self.tlist[self.pg.tstamps_[t1 - 1]]
+
+            if not ignore_lever:
+                wTcs = np.matmul(wTbs, self.Tbc.matrix())
+            else:
+                T_tmp = self.Tbc.matrix()
+                T_tmp[0:3, 3] = 0.0
+                wTcs = np.matmul(wTbs, T_tmp)
+
+            for i in range(0, t1):
+                TTT = np.linalg.inv(wTcs[i])
+                q = torch.tensor(Rotation.from_matrix(TTT[:3, :3]).as_quat())
+                t = torch.tensor(TTT[:3, 3])
+                self.pg.poses_[i] = torch.cat([t, q])
+                # self.disps[i] /= s
+                # Rewrite the depth of all patches
+                self.pg.patches_[i, :, 2] /= s
+
+            # For all non-keyframe poses
+            # s = torch.tensor(s).to(dtype=self.pg.poses_.dtype, device=self.pg.poses_.device)
+            # for t, (t0, dP) in self.pg.delta.items():
+            #     self.pg.delta[t] = (t0, dP.scale(s))
+        elif self.stereo:
+            disable_scale = True
+            poses = SE3(self.pg.poses_)
+            wTcs = poses.inv().matrix().cpu().numpy()
+
+            if not ignore_lever:
+                wTbs = np.matmul(wTcs, self.Tbc.inverse().matrix())
+            else:
+                T_tmp = self.Tbc.inverse().matrix()
+                T_tmp[0:3, 3] = 0.0
+                wTbs = np.matmul(wTcs, T_tmp)
+            cost = 0.0
+            #self.debug_rotation_imu_vs_visual(t0, t1, wTbs)
+
+
+            # solveGyroscopeBias
+            A = np.zeros([3, 3])
+            b = np.zeros(3)
+            H1 = np.zeros([15, 6], order="F", dtype=np.float64)
+            H2 = np.zeros([15, 3], order="F", dtype=np.float64)
+            H3 = np.zeros([15, 6], order="F", dtype=np.float64)
+            H4 = np.zeros([15, 3], order="F", dtype=np.float64)
+            H5 = np.zeros([15, 6], order="F", dtype=np.float64)
+            # navstate wrt. bias
+            H6 = np.zeros([15, 6], order="F", dtype=np.float64)
+            for i in range(t0, t1 - 1):
+                pose_i = gtsam.Pose3(wTbs[i])
+                pose_j = gtsam.Pose3(wTbs[i + 1])
+                # Rij = np.matmul(pose_i.rotation().matrix().T, pose_j.rotation().matrix())
+                imu_factor = gtsam.gtsam.CombinedImuFactor(
+                    0, 1, 2, 3, 4, 5, self.state.preintegrations[i]
+                )
+                err = imu_factor.evaluateErrorCustom(
+                    pose_i,
+                    self.state.vs[i],
+                    pose_j,
+                    self.state.vs[i + 1],
+                    self.state.bs[i],
+                    self.state.bs[i + 1],
+                    H1,
+                    H2,
+                    H3,
+                    H4,
+                    H5,
+                    H6,
+                )
+                tmp_A = H5[0:3, 3:6]
+                tmp_b = err[0:3]
+                cost += np.dot(tmp_b, tmp_b)
+                A += np.matmul(tmp_A.T, tmp_A)
+                b += np.matmul(tmp_A.T, tmp_b)
+            bg = -np.matmul(np.linalg.inv(A), b)
+            print(bg)
+
+            for i in range(0, t1 - 1):
+                pim = gtsam.PreintegratedCombinedMeasurements(
+                    self.state.params,
+                    gtsam.imuBias.ConstantBias(np.array([0.0, 0.0, 0.0]), bg),
+                )
+                for iii in range(len(self.state.preintegrations_meas[i])):
+                    dd = self.state.preintegrations_meas[i][iii]
+                    if dd[2] > 0:
+                        pim.integrateMeasurement(dd[0], dd[1], dd[2])
+                self.state.preintegrations[i] = pim
+                self.state.bs[i] = gtsam.imuBias.ConstantBias(np.array([0.0, 0.0, 0.0]), bg)
+
+            # linearAlignment
+            all_frame_count = t1 - t0
+            n_state = all_frame_count * 3 + 3 # + 1
+            A = np.zeros([n_state, n_state])
+            b = np.zeros(n_state)
+            i_count = 0
+            for i in range(t0, t1 - 1):
+                pose_i = gtsam.Pose3(wTbs[i])
+                pose_j = gtsam.Pose3(wTbs[i + 1])
+                R_i = pose_i.rotation().matrix()
+                t_i = pose_i.translation()
+                R_j = pose_j.rotation().matrix()
+                t_j = pose_j.translation()
+                pim = self.state.preintegrations[i]
+                # tic = self.Tbc.translation()
+
                 tmp_A = np.zeros([6, 9])
                 tmp_b = np.zeros(6)
-                pim = self.state.preintegrations[i]
                 dt = pim.deltaTij()
-
                 tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
-                tmp_A[0:3, 6:8] = np.matmul(R_i.T, lxly) * dt * dt / 2
-                tmp_A[0:3, 8] = np.matmul(R_i.T, t_j - t_i) / 100.0
-                tmp_b[0:3] = pim.deltaPij() - np.matmul(R_i.T, g0) * dt * dt / 2
-
-                tmp_A[3:6, 0:3] = -np.eye(3)
+                tmp_A[0:3, 6:9] = R_i.T * dt * dt / 2
+                # tmp_A[0:3, 9] = np.matmul(R_i.T, t_j - t_i) / 100.0
+                tmp_b[0:3] = pim.deltaPij()
+                tmp_A[3:6, 0:3] = -np.eye(3, 3)
                 tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
-                tmp_A[3:6, 6:8] = np.matmul(R_i.T, lxly) * dt
-                tmp_b[3:6] = pim.deltaVij() - np.matmul(R_i.T, g0) * dt
+                tmp_A[3:6, 6:9] = R_i.T * dt
+                tmp_b[3:6] = pim.deltaVij()
 
                 r_A = np.matmul(tmp_A.T, tmp_A)
                 r_b = np.matmul(tmp_A.T, tmp_b)
@@ -1369,67 +1559,131 @@ class DEIO:
             A = A * 1000.0
             b = b * 1000.0
             x = np.matmul(np.linalg.inv(A), b)
-            dg = x[-3:-1]
-            g0 = g0 + np.matmul(lxly, dg)
-            g0 = g0 / np.linalg.norm(g0) * 9.81
-            s = x[-1] / 100.0
+            # s = x[n_state - 1] / 100.0
 
-        if disable_scale:
-            s = 1.0
+            g = x[-3:]
 
-        # print('g,s:',g,s)
-        print(f"\033[31m the calculate g {g} and scaler {s} \033[0m ")
-        if math.fabs(np.linalg.norm(g) - 9.81) < 0.5 and s > 0:
-            print("V-I successfully initialized!")
+            # RefineGravity
+            g0 = g / np.linalg.norm(g) * 9.81
+            # lx = np.zeros(3)
+            # ly = np.zeros(3)
+            n_state = all_frame_count * 3 + 2 # + 1
+            A = np.zeros([n_state, n_state])
+            b = np.zeros(n_state)
 
-        # visualInitialAlign
-        wTbs[:, 0:3, 3] *= s  # !!!!!!!!!!!!!!!!!!!!!!!!
-        for i in range(0, t1 - t0):
-            self.state.vs[i + t0] = np.matmul(
-                wTbs[i + t0, 0:3, 0:3], x[i * 3 : i * 3 + 3]
-            )
+            for k in range(4):
+                aa = g / np.linalg.norm(g)
+                tmp = np.array([0.0, 0.0, 1.0])
 
-        # g2R
-        ng1 = g0 / np.linalg.norm(g0)
-        ng2 = np.array([0, 0, 1.0])
-        R0 = trans.FromTwoVectors(ng1, ng2)
-        yaw = trans.R2ypr(R0)[0]
-        R0 = np.matmul(trans.ypr2R(np.array([-yaw, 0, 0])), R0)
+                bb = tmp - np.dot(aa, tmp) * aa
+                bb /= np.linalg.norm(bb)
+                cc = np.cross(aa, bb)
+                bc = np.zeros([3, 2])
+                bc[0:3, 0] = bb
+                bc[0:3, 1] = cc
+                lxly = bc
 
-        # align for visualization
-        # ppp = np.matmul(R0, wTbs[t1 - 1, 0:3, 3])
-        # RRR = np.matmul(R0, wTbs[t1 - 1, 0:3, 0:3])
+                i_count = 0
+                for i in range(t0, t1 - 1):
+                    pose_i = gtsam.Pose3(wTbs[i])
+                    pose_j = gtsam.Pose3(wTbs[i + 1])
+                    R_i = pose_i.rotation().matrix()
+                    t_i = pose_i.translation()
+                    R_j = pose_j.rotation().matrix()
+                    t_j = pose_j.translation()
+                    tmp_A = np.zeros([6, 8])
+                    tmp_b = np.zeros(6)
+                    pim = self.state.preintegrations[i]
+                    dt = pim.deltaTij()
 
-        g = np.matmul(R0, g0)
-        for i in range(0, t1):
-            wTbs[i, 0:3, 3] = np.matmul(R0, wTbs[i, 0:3, 3])
-            wTbs[i, 0:3, 0:3] = np.matmul(R0, wTbs[i, 0:3, 0:3])
-            self.state.vs[i] = np.matmul(R0, self.state.vs[i])
-            self.state.wTbs[i] = gtsam.Pose3(wTbs[i])
+                    tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
+                    tmp_A[0:3, 6:8] = np.matmul(R_i.T, lxly) * dt * dt / 2
+                    # tmp_A[0:3, 8] = np.matmul(R_i.T, t_j - t_i) / 100.0
+                    tmp_b[0:3] = pim.deltaPij() - np.matmul(R_i.T, g0) * dt * dt / 2
 
-        self.vi_init_t1 = t1
-        self.vi_init_time = self.tlist[self.pg.tstamps_[t1 - 1]]
+                    tmp_A[3:6, 0:3] = -np.eye(3)
+                    tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
+                    tmp_A[3:6, 6:8] = np.matmul(R_i.T, lxly) * dt
+                    tmp_b[3:6] = pim.deltaVij() - np.matmul(R_i.T, g0) * dt
 
-        if not ignore_lever:
-            wTcs = np.matmul(wTbs, self.Tbc.matrix())
-        else:
-            T_tmp = self.Tbc.matrix()
-            T_tmp[0:3, 3] = 0.0
-            wTcs = np.matmul(wTbs, T_tmp)
+                    r_A = np.matmul(tmp_A.T, tmp_A)
+                    r_b = np.matmul(tmp_A.T, tmp_b)
 
-        for i in range(0, t1):
-            TTT = np.linalg.inv(wTcs[i])
-            q = torch.tensor(Rotation.from_matrix(TTT[:3, :3]).as_quat())
-            t = torch.tensor(TTT[:3, 3])
-            self.pg.poses_[i] = torch.cat([t, q])
-            # self.disps[i] /= s
-            # Rewrite the depth of all patches
-            self.pg.patches_[i, :, 2] /= s
+                    A[i_count * 3 : i_count * 3 + 6, i_count * 3 : i_count * 3 + 6] += r_A[
+                        0:6, 0:6
+                    ]
+                    b[i_count * 3 : i_count * 3 + 6] += r_b[0:6]
+                    A[-2:, -2:] += r_A[-2:, -2:]
+                    b[-2:] += r_b[-2:]
 
-        # For all non-keyframe poses
-        # s = torch.tensor(s).to(dtype=self.pg.poses_.dtype, device=self.pg.poses_.device)
-        # for t, (t0, dP) in self.pg.delta.items():
-        #     self.pg.delta[t] = (t0, dP.scale(s))
+                    A[i_count * 3 : i_count * 3 + 6, n_state - 2 :] += r_A[0:6, -2:]
+                    A[n_state - 2 :, i_count * 3 : i_count * 3 + 6] += r_A[-2:, 0:6]
+                    i_count += 1
+
+                A = A * 1000.0
+                b = b * 1000.0
+                x = np.matmul(np.linalg.inv(A), b)
+                dg = x[-2:]
+                g0 = g0 + np.matmul(lxly, dg)
+                g0 = g0 / np.linalg.norm(g0) * 9.81
+                # s = x[-1] / 100.0
+
+            if disable_scale:
+                s = 1.0
+
+            # print('g,s:',g,s)
+            print(f"\033[31m the calculate g {g0} and scaler {s} \033[0m ")
+            if math.fabs(np.linalg.norm(g0) - 9.81) < 0.5 and s > 0:
+                print("V-I successfully initialized! rad depth version")
+
+            # visualInitialAlign
+            wTbs[:, 0:3, 3] *= s  # !!!!!!!!!!!!!!!!!!!!!!!!
+            for i in range(0, t1 - t0):
+                self.state.vs[i + t0] = np.matmul(
+                    wTbs[i + t0, 0:3, 0:3], x[i * 3 : i * 3 + 3]
+                )
+
+            # g2R
+            ng1 = g0 / np.linalg.norm(g0)
+            ng2 = np.array([0, 0, 1.0])
+            R0 = trans.FromTwoVectors(ng1, ng2)
+            yaw = trans.R2ypr(R0)[0]
+            R0 = np.matmul(trans.ypr2R(np.array([-yaw, 0, 0])), R0)
+
+            # align for visualization
+            # ppp = np.matmul(R0, wTbs[t1 - 1, 0:3, 3])
+            # RRR = np.matmul(R0, wTbs[t1 - 1, 0:3, 0:3])
+
+            g = np.matmul(R0, g0)
+            for i in range(0, t1):
+                wTbs[i, 0:3, 3] = np.matmul(R0, wTbs[i, 0:3, 3])
+                wTbs[i, 0:3, 0:3] = np.matmul(R0, wTbs[i, 0:3, 0:3])
+                self.state.vs[i] = np.matmul(R0, self.state.vs[i])
+                self.state.wTbs[i] = gtsam.Pose3(wTbs[i])
+
+            self.vi_init_t1 = t1
+            self.vi_init_time = self.tlist[self.pg.tstamps_[t1 - 1]]
+
+            if not ignore_lever:
+                wTcs = np.matmul(wTbs, self.Tbc.matrix())
+            else:
+                T_tmp = self.Tbc.matrix()
+                T_tmp[0:3, 3] = 0.0
+                wTcs = np.matmul(wTbs, T_tmp)
+
+            for i in range(0, t1):
+                TTT = np.linalg.inv(wTcs[i])
+                q = torch.tensor(Rotation.from_matrix(TTT[:3, :3]).as_quat())
+                t = torch.tensor(TTT[:3, 3])
+                self.pg.poses_[i] = torch.cat([t, q])
+                # self.disps[i] /= s
+                # Rewrite the depth of all patches
+                self.pg.patches_[i, :, 2] /= s
+
+            # For all non-keyframe poses
+            # s = torch.tensor(s).to(dtype=self.pg.poses_.dtype, device=self.pg.poses_.device)
+            # for t, (t0, dP) in self.pg.delta.items():
+            #     self.pg.delta[t] = (t0, dP.scale(s))
 
     def init_VI(self):
         """initialize the V-I system, referring to VIN-Fusion"""

@@ -10,6 +10,7 @@ import gtsam
 import h5py
 import hdf5plugin
 import numpy as np
+from sympy import plot
 import torch
 from evo.core import sync
 from evo.core.metrics import PoseRelation
@@ -17,6 +18,28 @@ from evo.core.trajectory import PoseTrajectory3D
 from evo.tools import file_interface
 from scipy.spatial.transform import Rotation as R
 from tqdm import tqdm
+
+import argparse
+import cProfile
+import os
+import pstats
+from itertools import islice
+from collections import OrderedDict
+import time
+import copy
+
+import cv2
+import evo.main_ape as main_ape
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from evo.core import sync
+from evo.core.metrics import PoseRelation
+from evo.core.trajectory import PoseTrajectory3D
+from evo.tools import file_interface, plot
+from scipy.spatial.transform import Rotation as R
+
 
 from dpvo.config import cfg
 from dpvo.deio import DEIO
@@ -98,7 +121,7 @@ def ev_generator(
             tx = (tx * scale).astype(np.int32)
             ty = (ty * scale).astype(np.int32)
 
-        print("event count", idx1 - idx0)
+        #print("event count", idx1 - idx0)
 
         rect = rect_map[ty, tx]
         x_rect = np.ascontiguousarray(rect[..., 0])
@@ -106,7 +129,7 @@ def ev_generator(
 
         tperf = time.perf_counter()
         voxel = to_voxel_grid(x_rect, y_rect, tb, tp, H, W, bins)
-        print("to_voxel_grid time", time.perf_counter() - tperf)
+        #print("to_voxel_grid time", time.perf_counter() - tperf)
 
         yield (t1_ms / 1e3, voxel, intrinsics_new)
 
@@ -173,11 +196,231 @@ def main():
     parser.add_argument("--clahe", action="store_true")  # wont work
     parser.add_argument("--save_point_cloud", action="store_true")
     parser.add_argument("--save_matches", action="store_true")
+ # Live trajectory visualization arguments
+    parser.add_argument("--live", action="store_true", help="Enable live trajectory visualization")
+    parser.add_argument("--refresh_rate", type=float, default=2.0, help="Live plot refresh rate in seconds")
+    parser.add_argument("--plot_mode", type=str, default="xyz", choices=["xy", "xz", "yz", "xyz"], help="Plot mode for trajectory visualization")
+    parser.add_argument("--t_max", type=float, default=0.02, help="Max time for trajectory plot (seconds from start)")
+    parser.add_argument("--align_live", action="store_true", help="Align trajectory to ground truth in live mode")
+    parser.add_argument("--correct_scale_live", action="store_true", help="Correct scale during live alignment")
+    parser.add_argument("--live_figsize", type=float, nargs=2, default=[10, 8], help="Figure size for live plot (width height)")
+    parser.add_argument("--axis_equal", action="store_true", default=True, help="Use equal axis scaling")
+    parser.add_argument("--align_interval", type=float, default=5.0, help="Interval in seconds for GT alignment and ATE calculation")
 
     args = parser.parse_args()
 
     cfg.merge_from_file(args.config)
     cfg.merge_from_list(args.opts)
+    
+     # Live trajectory plotter class
+    class LiveTrajectoryPlotter:
+        def __init__(self, gt_path=None, refresh_rate=2.0, plot_mode="xz", t_max=None,
+                     align=True, correct_scale=False, figsize=(10, 8), axis_equal=True,
+                     align_interval=100.0):
+            self.gt_path = gt_path
+            self.refresh_rate = refresh_rate
+            self.plot_mode_str = plot_mode
+            self.t_max = t_max
+            self.align = align
+            self.correct_scale = correct_scale
+            self.figsize = figsize
+            self.axis_equal = axis_equal
+            self.align_interval = align_interval
+            
+            self.traj_ref = None
+            if gt_path is not None:
+                self.traj_ref = file_interface.read_tum_trajectory_file(gt_path)
+            
+            self._poses = None
+            self._tstamps = None
+            self._last_update = 0
+            self._last_align = 0
+            self._start_time = None
+            self._cached_ate = None
+            self._cached_aligned_positions = None
+            self._cached_gt_positions = None
+            
+            # Set up plot mode
+            self.plot_mode = {
+                "xy": plot.PlotMode.xy,
+                "xz": plot.PlotMode.xz,
+                "yz": plot.PlotMode.yz,
+                "xyz": plot.PlotMode.xyz,
+            }.get(plot_mode, plot.PlotMode.xz)
+            
+            # Initialize figure with interactive mode
+            plt.ion()  # Enable interactive mode
+            self.fig = plt.figure(figsize=self.figsize)
+            if self.plot_mode_str == "xyz":
+                self.ax = self.fig.add_subplot(111, projection='3d')
+            else:
+                self.ax = self.fig.add_subplot(111)
+            self.fig.canvas.manager.set_window_title('Live Trajectory Visualization')
+            self.ax.set_title('Waiting for trajectory data...')
+            plt.show(block=False)  # Show window immediately without blocking
+            plt.pause(0.1)  # Small pause to ensure window appears
+            
+        def start(self):
+            self._start_time = time.time()
+            
+        def stop(self):
+            plt.ioff()
+            plt.close(self.fig)
+            
+        def update_trajectory(self, poses, tstamps):
+            """Update the trajectory data and redraw if enough time has passed (called from main thread)"""
+            self._poses = poses.copy() if poses is not None else None
+            self._tstamps = tstamps.copy() if tstamps is not None else None
+            
+            # Check if enough time has passed since last update
+            current_time = time.time()
+            if current_time - self._last_update >= self.refresh_rate:
+                self._last_update = current_time
+                
+                # Check if we should do alignment (every align_interval seconds)
+                do_align = False
+                if self.traj_ref is not None and self.align:
+                    if current_time - self._last_align >= self.align_interval:
+                        self._last_align = current_time
+                        do_align = True
+                
+                self._redraw(do_align=do_align)
+                
+        def _redraw(self, do_align=False):
+            """Redraw the plot with current trajectory data"""
+            poses = self._poses
+            tstamps = self._tstamps
+                
+            if poses is None or len(poses) < 2:
+                return
+                
+            try:
+                # Get positions directly from poses array (x, y, z are first 3 columns)
+                positions = poses[:, :3]
+                ate_str = ""
+                gt_positions = None
+                
+                # Do alignment if requested
+                if do_align and self.traj_ref is not None and len(poses) >= 3:
+                    try:
+                        traj_est = PoseTrajectory3D(
+                            positions_xyz=poses[:, :3],
+                            orientations_quat_wxyz=poses[:, [6, 3, 4, 5]],
+                            timestamps=tstamps,
+                        )
+                        
+                        traj_ref_sync, traj_est_sync = sync.associate_trajectories(
+                            copy.deepcopy(self.traj_ref), copy.deepcopy(traj_est)
+                        )
+                        
+                        if traj_est_sync.num_poses >= 3:
+                            traj_est_sync.align(traj_ref_sync, correct_scale=self.correct_scale)
+                            
+                            # Calculate ATE
+                            result = main_ape.ape(
+                                traj_ref_sync,
+                                traj_est_sync,
+                                est_name="traj",
+                                pose_relation=PoseRelation.translation_part,
+                                align=False,
+                                correct_scale=False,
+                            )
+                            
+                            # Cache results
+                            self._cached_ate = result.stats['rmse']
+                            self._cached_aligned_positions = traj_est_sync.positions_xyz
+                            self._cached_gt_positions = traj_ref_sync.positions_xyz
+                            print(f"[ALIGN] ATE: {self._cached_ate:.3f}m (aligned {traj_est_sync.num_poses}")
+                    except Exception as e:
+                        print(f"Alignment error: {e}")
+                
+                # Use cached ATE if available
+                if self._cached_ate is not None:
+                    ate_str = f" | ATE: {self._cached_ate:.3f}m"
+                
+                # Clear and redraw
+                self.ax.clear()
+                
+                # Plot ground truth if we have cached aligned positions
+                if self._cached_gt_positions is not None:
+                    gt_pos = self._cached_gt_positions
+                    if self.plot_mode_str == "xy":
+                        self.ax.plot(gt_pos[:, 0], gt_pos[:, 1], '--', color='gray', linewidth=1.5, label='Ground Truth')
+                    elif self.plot_mode_str == "xz":
+                        self.ax.plot(gt_pos[:, 0], gt_pos[:, 2], '--', color='gray', linewidth=1.5, label='Ground Truth')
+                    elif self.plot_mode_str == "yz":
+                        self.ax.plot(gt_pos[:, 1], gt_pos[:, 2], '--', color='gray', linewidth=1.5, label='Ground Truth')
+                    elif self.plot_mode_str == "xyz":
+                        self.ax.plot(gt_pos[:, 0], gt_pos[:, 1], gt_pos[:, 2], '--', color='gray', linewidth=1.5, label='Ground Truth')
+                
+                # Use aligned positions if available, otherwise raw
+                plot_positions = self._cached_aligned_positions if self._cached_aligned_positions is not None else positions
+                
+                # Simple matplotlib plotting based on plot mode
+                if self.plot_mode_str == "xy":
+                    self.ax.plot(plot_positions[:, 0], plot_positions[:, 1], '-', color='blue', linewidth=2, label='Estimated')
+                    self.ax.scatter([plot_positions[-1, 0]], [plot_positions[-1, 1]], c='red', s=100, marker='o', zorder=5, label='Current')
+                    self.ax.set_xlabel('X (m)')
+                    self.ax.set_ylabel('Y (m)')
+                elif self.plot_mode_str == "xz":
+                    self.ax.plot(plot_positions[:, 0], plot_positions[:, 2], '-', color='blue', linewidth=2, label='Estimated')
+                    self.ax.scatter([plot_positions[-1, 0]], [plot_positions[-1, 2]], c='red', s=100, marker='o', zorder=5, label='Current')
+                    self.ax.set_xlabel('X (m)')
+                    self.ax.set_ylabel('Z (m)')
+                elif self.plot_mode_str == "yz":
+                    self.ax.plot(plot_positions[:, 1], plot_positions[:, 2], '-', color='blue', linewidth=2, label='Estimated')
+                    self.ax.scatter([plot_positions[-1, 1]], [plot_positions[-1, 2]], c='red', s=100, marker='o', zorder=5, label='Current')
+                    self.ax.set_xlabel('Y (m)')
+                    self.ax.set_ylabel('Z (m)')
+                elif self.plot_mode_str == "xyz":
+                    self.ax.plot(plot_positions[:, 0], plot_positions[:, 1], plot_positions[:, 2], '-', color='blue', linewidth=2, label='Estimated')
+                    self.ax.scatter([plot_positions[-1, 0]], [plot_positions[-1, 1]], [plot_positions[-1, 2]], c='red', s=100, marker='o', zorder=5, label='Current')
+                    self.ax.set_xlabel('X (m)')
+                    self.ax.set_ylabel('Y (m)')
+                    self.ax.set_zlabel('Z (m)')
+                
+                # Set title with stats
+                elapsed = time.time() - self._start_time if self._start_time else 0
+                title = f"Live Trajectory | Poses: {len(poses)} | Time: {elapsed:.1f}s{ate_str}"
+                self.ax.set_title(title)
+                self.ax.legend(loc='upper right')
+                
+                if self.axis_equal and self.plot_mode_str != "xyz":
+                    self.ax.set_aspect('equal')
+                
+                # Force update the display
+                self.fig.canvas.draw()
+                self.fig.canvas.flush_events()
+                plt.pause(0.01)
+                
+            except Exception as e:
+                print(f"Live plot error: {e}")
+                import traceback
+                traceback.print_exc()
+    
+    # Initialize live plotter if enabled
+    live_plotter = None
+    if args.live:
+        live_plotter = LiveTrajectoryPlotter(
+            gt_path=args.gt,
+            refresh_rate=args.refresh_rate,
+            plot_mode=args.plot_mode,
+            t_max=args.t_max,
+            align=args.align_live or args.gt is not None,
+            correct_scale=args.correct_scale_live,
+            figsize=tuple(args.live_figsize),
+            axis_equal=args.axis_equal,
+            align_interval=args.align_interval,
+        )
+        live_plotter.start()
+
+    def _vec7_to_mat44(vec7):
+        t = np.array(vec7[:3], dtype=np.float64)
+        q = np.array(vec7[3:], dtype=np.float64)
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = R.from_quat(q).as_matrix()
+        T[:3, 3] = t
+        return T
 
     if args.scene is not None:
         scene = args.scene
@@ -211,7 +454,7 @@ def main():
 
         slam.Ti1c = read_extrinsic_imu(args.data_h5, args.imu, args.camera)
         slam.Tbc = gtsam.Pose3(slam.Ti1c)
-        slam.state.set_imu_params([0.16, 0.05, 0.003, 4.0e-5])
+        slam.state.set_imu_params([0.16, 0.05, 0.006, 8.0e-5])
         slam.all_imu = read_imu(args.data_h5, args.imu)
 
         generator1 = pgenerator(
@@ -241,8 +484,12 @@ def main():
             zip(generator1, generator2, strict=False)
         ):
             if args.show:
+                #render only the quarter of the resolution for speed    
+                
                 image1 = voxel_to_img(voxel1)
                 image2 = voxel_to_img(voxel2)
+                image1 = cv2.resize(image1, (W // 4, H // 4))
+                image2 = cv2.resize(image2, (W // 4, H // 4))   
                 concat = cv2.hconcat([image1, image2])
                 cv2.imshow("concat", concat)
                 cv2.waitKey(1)
@@ -255,6 +502,22 @@ def main():
 
             with Timer("total", enabled=args.timeit, file=args.timeit_file):
                 slam(t1, (voxel1, voxel2), (intrinsics1, intrinsics2))
+                
+                        # Update live trajectory visualization
+            if live_plotter is not None and slam.n > 1:
+                try:
+                    # Get current trajectory estimate
+                    current_poses, current_tstamps = slam.get_current_trajectory()
+                    if current_poses is not None and len(current_poses) > 1:
+                        live_plotter.update_trajectory(current_poses, current_tstamps)
+                    elif i % 100 == 0:  # Debug every 100 frames
+                        print(f"[DEBUG] Frame {i}: poses={current_poses is not None}, n={slam.n}, counter={slam.counter}")
+                except Exception as e:
+                    print(f"Live update error: {e}")  # Debug output
+
+        # Stop live plotter before final processing
+        if live_plotter is not None:
+            live_plotter.stop()
 
             if args.save_matches and slam.concatenated_image is not None:
                 os.makedirs(f"saved_matches/M3ED_{scene}{args.name}", exist_ok=True)
