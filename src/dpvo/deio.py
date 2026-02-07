@@ -20,7 +20,6 @@ from .utils import Timer, flatmeshgrid
 
 import csv
 from pathlib import Path
-from pyparsing import Path
 
 mp.set_start_method("spawn", True)
 
@@ -54,7 +53,7 @@ class DEIO:
         self.args = cfg
         self.load_weights(network)
         self.is_initialized = False
-        self.enable_timing = False
+        self.enable_timing = enable_timing
         self.timing_file = timing_file
 
         self.M = self.cfg.PATCHES_PER_FRAME
@@ -120,6 +119,12 @@ class DEIO:
         extrinsics = torch.from_numpy(extrinsics).cuda()
         self.extrinsics = extrinsics.view(1, 7).float()
 
+        # Print stereo baseline for debugging scale issues
+        baseline = np.linalg.norm(extrinsics[:3].cpu().numpy())
+        print(f"\033[33m[DEIO] Stereo extrinsics: t=[{extrinsics[0]:.4f}, {extrinsics[1]:.4f}, {extrinsics[2]:.4f}], baseline={baseline:.4f}m\033[0m")
+        if baseline < 0.01:
+            print(f"\033[31m[WARNING] Stereo baseline is very small ({baseline:.6f}m)! This will not provide good scale constraints.\033[0m")
+
         self.viewer = None
 
         ### event-based DBA (all times should have been offset by a time offset)
@@ -156,8 +161,11 @@ class DEIO:
         self.vi_init_t1 = -1  # t1 of visual-inertial initialization
         self.vi_warmup = self.cfg.VI_WARM_UP_N
         # The visual warmup starts initialization after 12 frames
-        self.init_pose_sigma = np.array([0.1, 0.1, 0.0001, 0.0001, 0.0001, 0.0001])
-        self.init_bias_sigma = np.array([1.0, 1.0, 1.0, 0.1, 0.1, 0.1])
+        # STEREO FIX: Use symmetric translation sigma - asymmetric z (0.0001) prevented scale correction
+        # For stereo, all translation directions should have similar uncertainty
+        self.init_pose_sigma = np.array([0.1, 0.1, 0.1, 0.001, 0.001, 0.001])
+        self.init_bias_sigma = np.array([0.5, 0.5, 0.5, 0.05, 0.05, 0.05])
+        self.init_vel_sigma = np.array([0.5, 0.5, 0.5])  # Velocity prior sigma
 
         # local optimization window
         # Starting frame index
@@ -171,7 +179,7 @@ class DEIO:
         self.is_init_VI = False  # Is visual-inertial initialized
 
         # Whether to perform visual estimation only. When cfg.ENALBE_IMU is False, only visual estimation is performed and visual_only is true. When cfg.ENALBE_IMU is True, visual_only is False.
-        self.visual_only = False
+        self.visual_only = True
         self.visual_only_init = False
 
         # True # Whether to perform high-frequency output
@@ -220,6 +228,14 @@ class DEIO:
                         B(i),
                         self.state.bs[i],
                         gtsam.noiseModel.Diagonal.Sigmas(self.init_bias_sigma),
+                    )
+                )
+                # STEREO FIX: Add velocity prior to prevent velocity drift causing scale issues
+                self.prior_factor_map[i].append(
+                    gtsam.PriorFactorVector(
+                        V(i),
+                        self.state.vs[i],
+                        gtsam.noiseModel.Diagonal.Sigmas(self.init_vel_sigma),
                     )
                 )
             self.last_t0 = t0
@@ -397,13 +413,57 @@ class DEIO:
         corr2 = altcorr.corr(self.gmap, self.pyramid[1], coords / 4, ii1, jj1, 3)
         return torch.stack([corr1, corr2], -1).view(1, len(ii), -1)
 
+    def _get_line_search_mode(self):
+        """Normalize STEREO_LINE_SEARCH config to string mode.
+        Returns: "off", "mask", or "1d"
+        Backward compat: True → "mask", False → "off"
+        """
+        val = getattr(self.cfg, 'STEREO_LINE_SEARCH', 'off')
+        if val is True or val == 'True':
+            return 'mask'
+        if val is False or val == 'False':
+            return 'off'
+        return str(val).lower()
+
     def corr_s(self, coords, indicies=None):
-        """local correlation volume"""
+        """local correlation volume for stereo (right camera)"""
         ii, jj = indicies if indicies is not None else (self.pg.kk, self.pg.jj)
         ii1 = ii % (self.M * self.pmem)
         jj1 = jj % (self.mem)
-        corr1 = altcorr.corr(self.gmap, self.pyramid_s[0], coords / 1, ii1, jj1, 3)
-        corr2 = altcorr.corr(self.gmap, self.pyramid_s[1], coords / 4, ii1, jj1, 3)
+
+        ls_mode = self._get_line_search_mode()
+
+        if ls_mode == '1d':
+            # Efficient 1D CUDA kernel — only computes along horizontal epipolar line
+            # Returns shape [B, edges, 2R+1, P_h, P_w] (no y-offset dimension)
+            R = 3
+            corr1_1d = altcorr.corr_1d(self.gmap, self.pyramid_s[0], coords / 1, ii1, jj1, R)
+            corr2_1d = altcorr.corr_1d(self.gmap, self.pyramid_s[1], coords / 4, ii1, jj1, R)
+
+            # Pad into [B, edges, 2R+1, 2R+1, P_h, P_w] for GRU compatibility
+            D = 2 * R + 1  # = 7
+            shape = list(corr1_1d.shape)  # [B, edges, 7, P_h, P_w]
+            pad_shape = [shape[0], shape[1], D, D, shape[3], shape[4]]
+            corr1 = torch.zeros(pad_shape, device=corr1_1d.device, dtype=corr1_1d.dtype)
+            corr2 = torch.zeros(pad_shape, device=corr2_1d.device, dtype=corr2_1d.dtype)
+            corr1[:, :, :, R, :, :] = corr1_1d  # center y-row
+            corr2[:, :, :, R, :, :] = corr2_1d
+
+        elif ls_mode == 'mask':
+            # Full 2D correlation then mask to horizontal center row
+            corr1 = altcorr.corr(self.gmap, self.pyramid_s[0], coords / 1, ii1, jj1, 3)
+            corr2 = altcorr.corr(self.gmap, self.pyramid_s[1], coords / 4, ii1, jj1, 3)
+            # Shape: (B, edges, x_off, y_off, P_h, P_w) — zero all y except center
+            center_y = corr1.shape[3] // 2
+            mask = torch.zeros_like(corr1)
+            mask[:, :, :, center_y, :, :] = 1.0
+            corr1 = corr1 * mask
+            corr2 = corr2 * mask
+
+        else:  # "off" — standard full 2D correlation
+            corr1 = altcorr.corr(self.gmap, self.pyramid_s[0], coords / 1, ii1, jj1, 3)
+            corr2 = altcorr.corr(self.gmap, self.pyramid_s[1], coords / 4, ii1, jj1, 3)
+
         return torch.stack([corr1, corr2], -1).view(1, len(ii), -1)
 
     def reproject(self, indicies=None):
@@ -747,11 +807,13 @@ class DEIO:
                             # Add IMU factors
 
                 # Get the prior map
-                keys = self.prior_factor_map.keys()
-                for i in sorted(keys):
+                keys_to_delete = []
+                for i in sorted(self.prior_factor_map.keys()):
                     if i < t0:
                         for iii in range(len(self.prior_factor_map[i])):
                             graph.push_back(self.prior_factor_map[i][iii])
+                        keys_to_delete.append(i)
+                for i in keys_to_delete:
                     del self.prior_factor_map[i]
                 # If there is a marg_factor, add it to the graph
                 if self.marg_factor is not None:
@@ -969,10 +1031,34 @@ class DEIO:
                 weight_s = weight_s.float()
                 target_s = coords_s[..., self.P // 2, self.P // 2] + delta_s.float()
 
+        ls_mode = self._get_line_search_mode()
+        if ls_mode in ('mask', '1d'):
+            # For rectified stereo: suppress y-component
+            # Keep reprojected y-coord (no delta correction in y)
+            target_s[..., 1] = coords_s[..., self.P // 2, self.P // 2, 1]
+            # Zero y-weight so BA ignores y-residual entirely
+            weight_s[..., 1] = 0.0
+
         self.pg.target = target
         self.pg.weight = weight
         self.pg.target_s = target_s
         self.pg.weight_s = weight_s
+
+        # Diagnostic: Compare mono vs stereo weights (print occasionally)
+        if self.n % 10 == 0 and self.n > 0:
+            mono_w = weight.mean().item()
+            mono_max = weight.max().item()
+            if ls_mode in ('mask', '1d'):
+                stereo_w = weight_s[..., 0].mean().item()
+                stereo_max = weight_s[..., 0].max().item()
+            else:
+                stereo_w = weight_s.mean().item()
+                stereo_max = weight_s.max().item()
+            # Check self-edges (ii == jj) which are critical for stereo scale
+            self_edges = (self.pg.ii == self.pg.jj)
+            n_self_edges = self_edges.sum().item()
+            ls_tag = f" [LINE_SEARCH={ls_mode}]" if ls_mode != 'off' else ""
+            print(f"\033[36m[Weights n={self.n}] Mono: mean={mono_w:.3f}, max={mono_max:.3f} | Stereo: mean={stereo_w:.3f}, max={stereo_max:.3f} | Self-edges: {n_self_edges}{ls_tag}\033[0m")
 
         with Timer("ba", enabled=self.enable_timing, file=self.timing_file):
             try:
@@ -989,6 +1075,12 @@ class DEIO:
                         )
                         full_weight = torch.cat(
                             (self.pg.weight_inac, self.pg.weight), dim=1
+                        )
+                        full_target_s = torch.cat(
+                            (self.pg.target_s_inac, self.pg.target_s), dim=1
+                        )
+                        full_weight_s = torch.cat(
+                            (self.pg.weight_s_inac, self.pg.weight_s), dim=1
                         )
                         full_ii = torch.cat((self.pg.ii_inac, self.pg.ii))
                         full_jj = torch.cat((self.pg.jj_inac, self.pg.jj))
@@ -1121,6 +1213,7 @@ class DEIO:
 
     def init_IMU(self):
         """initialize IMU states"""
+
         cur_t = float(self.tlist[self.pg.tstamps_[self.t0]])
         # Get the current timestamp, self.t0 is just the counter for keyframes as 0, corresponding to getting the global time index
 
@@ -1177,24 +1270,23 @@ class DEIO:
 
                 self.cur_imu_ii += 1
 
-            # Initialize as the transformation matrix from camera to IMU
-            Twc = np.matmul(
-                np.array(
-                    [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0.02 * i], [0, 0, 0, 1]]
-                ),
-                self.Ti1c,
-            )
-            #  perturb the camera poses, which benefits the robustness of initial BA
-            TTT = torch.tensor(np.linalg.inv(Twc))
-            # Convert the inverse of the homogeneous transformation matrix Twc to a PyTorch tensor. i.e. Tcw
-            q = torch.tensor(Rotation.from_matrix(TTT[:3, :3]).as_quat())
-            # Convert the rotation matrix to a quaternion
-            t = TTT[:3, 3]
-            if not self.imu_enabled:
-                # If IMU is not used (if it is false, it is initialized to false, so it will be executed)
-                self.pg.poses_[i] = torch.cat([t, q])
-                # Assign values
-                # gwp_donothing=1
+            # # Initialize as the transformation matrix from camera to IMU
+            # Twc = np.matmul(
+            #     np.array(
+            #         [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0.02 * i], [0, 0, 0, 1]]
+            #     ),
+            #     self.Ti1c,
+            # )
+            # #  perturb the camera poses, which benefits the robustness of initial BA
+            # TTT = torch.tensor(np.linalg.inv(Twc))
+            # # Convert the inverse of the homogeneous transformation matrix Twc to a PyTorch tensor. i.e. Tcw
+            # q = torch.tensor(Rotation.from_matrix(TTT[:3, :3]).as_quat())
+            # # Convert the rotation matrix to a quaternion
+            # t = TTT[:3, 3]
+            # if not self.imu_enabled:
+            #     # If IMU is not used (if it is false, it is initialized to false, so it will be executed)
+            #     self.pg.poses_[i] = torch.cat([t, q])
+            #     # Assign values
 
     def __initialize(self):
         """initialize the DEIO system"""
@@ -1399,6 +1491,10 @@ class DEIO:
             print(f"\033[31m the calculate g {g} and scaler {s} \033[0m ")
             if math.fabs(np.linalg.norm(g) - 9.81) < 0.5 and s > 0:
                 print("V-I successfully initialized!")
+            else:
+                # STEREO FIX: Abort initialization if gravity or scale estimate is bad
+                print(f"\033[31m WARNING: VI init failed! g_norm={np.linalg.norm(g):.3f}, s={s:.3f}. Skipping this init attempt. \033[0m")
+                return  # Don't proceed with bad initialization
 
             # visualInitialAlign
             wTbs[:, 0:3, 3] *= s  # !!!!!!!!!!!!!!!!!!!!!!!!
@@ -1535,8 +1631,9 @@ class DEIO:
                 dt = pim.deltaTij()
                 tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
                 tmp_A[0:3, 6:9] = R_i.T * dt * dt / 2
-                # tmp_A[0:3, 9] = np.matmul(R_i.T, t_j - t_i) / 100.0
-                tmp_b[0:3] = pim.deltaPij()
+                # For stereo: scale s=1 is known, so move translation term to RHS
+                # Original mono: tmp_A[0:3, 9] = np.matmul(R_i.T, t_j - t_i) / 100.0
+                tmp_b[0:3] = pim.deltaPij() - np.matmul(R_i.T, t_j - t_i)
                 tmp_A[3:6, 0:3] = -np.eye(3, 3)
                 tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
                 tmp_A[3:6, 6:9] = R_i.T * dt
@@ -1559,7 +1656,9 @@ class DEIO:
             A = A * 1000.0
             b = b * 1000.0
             x = np.matmul(np.linalg.inv(A), b)
-            # s = x[n_state - 1] / 100.0
+
+            # STEREO FIX: Scale is already known from stereo baseline, always 1.0
+            s = 1.0
 
             g = x[-3:]
 
@@ -1598,8 +1697,9 @@ class DEIO:
 
                     tmp_A[0:3, 0:3] = -dt * np.eye(3, 3)
                     tmp_A[0:3, 6:8] = np.matmul(R_i.T, lxly) * dt * dt / 2
-                    # tmp_A[0:3, 8] = np.matmul(R_i.T, t_j - t_i) / 100.0
-                    tmp_b[0:3] = pim.deltaPij() - np.matmul(R_i.T, g0) * dt * dt / 2
+                    # For stereo: scale s=1 is known, so move translation term to RHS
+                    # Original mono: tmp_A[0:3, 8] = np.matmul(R_i.T, t_j - t_i) / 100.0
+                    tmp_b[0:3] = pim.deltaPij() - np.matmul(R_i.T, g0) * dt * dt / 2 - np.matmul(R_i.T, t_j - t_i)
 
                     tmp_A[3:6, 0:3] = -np.eye(3)
                     tmp_A[3:6, 3:6] = np.matmul(R_i.T, R_j)
@@ -1628,16 +1728,37 @@ class DEIO:
                 g0 = g0 / np.linalg.norm(g0) * 9.81
                 # s = x[-1] / 100.0
 
+            # NOTE: s is already set to 1.0 before gravity refinement loop for stereo.
+            # The disable_scale check here is redundant but kept for safety.
             if disable_scale:
                 s = 1.0
 
-            # print('g,s:',g,s)
-            print(f"\033[31m the calculate g {g0} and scaler {s} \033[0m ")
+            # Diagnostic output for stereo VI alignment
+            print(f"\033[33m[Stereo VI] Gravity estimate: g0={g0}, |g0|={np.linalg.norm(g0):.4f}\033[0m")
+            print(f"\033[33m[Stereo VI] Scale: s={s:.6f} (should be 1.0 for stereo)\033[0m")
+
+            # Check velocity magnitudes
+            vel_norms = [np.linalg.norm(x[i*3:(i+1)*3]) for i in range(t1-t0)]
+            print(f"\033[33m[Stereo VI] Velocity norms (body frame): min={min(vel_norms):.3f}, max={max(vel_norms):.3f}, mean={np.mean(vel_norms):.3f} m/s\033[0m")
+
+            # Check translation magnitudes before and after
+            trans_norms = [np.linalg.norm(wTbs[i, 0:3, 3]) for i in range(t0, t1)]
+            print(f"\033[33m[Stereo VI] Translation norms: min={min(trans_norms):.3f}, max={max(trans_norms):.3f} m\033[0m")
+
             if math.fabs(np.linalg.norm(g0) - 9.81) < 0.5 and s > 0:
-                print("V-I successfully initialized! rad depth version")
+                print("\033[32mV-I successfully initialized! stereo version\033[0m")
+            else:
+                # STEREO FIX: Abort initialization if gravity estimate is too far from 9.81
+                print(f"\033[31m WARNING: VI init failed! g_norm={np.linalg.norm(g0):.3f}, s={s:.3f}. Skipping this init attempt. \033[0m")
+                return  # Don't proceed with bad initialization
 
             # visualInitialAlign
-            wTbs[:, 0:3, 3] *= s  # !!!!!!!!!!!!!!!!!!!!!!!!
+            # STEREO FIX: s=1.0 for stereo, so this is effectively a no-op
+            wTbs[:, 0:3, 3] *= s
+
+            # Use refined velocities from the final gravity refinement iteration
+            # The gravity refinement loop jointly optimizes velocities and gravity,
+            # so the final 'x' contains the best velocity estimates
             for i in range(0, t1 - t0):
                 self.state.vs[i + t0] = np.matmul(
                     wTbs[i + t0, 0:3, 0:3], x[i * 3 : i * 3 + 3]
@@ -1676,9 +1797,11 @@ class DEIO:
                 q = torch.tensor(Rotation.from_matrix(TTT[:3, :3]).as_quat())
                 t = torch.tensor(TTT[:3, 3])
                 self.pg.poses_[i] = torch.cat([t, q])
-                # self.disps[i] /= s
-                # Rewrite the depth of all patches
-                self.pg.patches_[i, :, 2] /= s
+                # STEREO FIX: Depths are already metric from stereo baseline.
+                # Dividing by s=1.0 is a no-op but could introduce float precision issues.
+                # Only rescale if s is significantly different from 1.0 (shouldn't happen in stereo)
+                if abs(s - 1.0) > 1e-6:
+                    self.pg.patches_[i, :, 2] /= s
 
             # For all non-keyframe poses
             # s = torch.tensor(s).to(dtype=self.pg.poses_.dtype, device=self.pg.poses_.device)
@@ -1702,7 +1825,7 @@ class DEIO:
             var_g += np.linalg.norm(tmp_g - aver_g) ** 2
         var_g = math.sqrt(var_g / ccount)
         norm = np.linalg.norm(self.poses[-1].data[:3].cpu().numpy())
-        if var_g < self.cfg.VI_INIT_VAR_G and norm < self.cfg.VI_INIT_NORM:
+        if var_g < self.cfg.VI_INIT_VAR_G:
             print("IMU excitation not enough!", var_g, norm)
         else:
             poses = SE3(self.pg.poses_)
@@ -1723,7 +1846,6 @@ class DEIO:
                 self.VisualIMUAlignment(self.t1 - 8, self.t1, ignore_lever=False)
                 self.update()
                 # Update graph
-                self.VisualIMUAlignment(self.t1 - 8, self.t1, ignore_lever=False)
                 self.imu_enabled = True  # Turn on IMU after completing visual-inertial alignment (IMU will be used in BA update after this~)
             else:
                 # The following can be ignored
@@ -1937,10 +2059,7 @@ class DEIO:
                 self.pg.poses_[self.n] = tvec_qvec
 
         # TODO better depth initialization
-        patches[:, :, 2] = torch.rand_like(patches[:, :, 2, 0, 0, None, None])
-        if self.is_initialized:
-            s = torch.median(self.pg.patches_[self.n - 3 : self.n, :, 2])
-            patches[:, :, 2] = s
+        patches[:, :, 2] = torch.rand_like(patches[:, :, 2, 0, 0, None, None]) * 0.002
 
         self.pg.patches_[self.n] = patches
         # self.images[self.n] = current_frame.cpu().numpy().transpose(1, 2, 0)

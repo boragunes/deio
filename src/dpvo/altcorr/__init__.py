@@ -1,3 +1,3 @@
-from .correlation import corr, patchify
+from .correlation import corr, corr_1d, patchify
 
-__all__ = ["corr", "patchify"]
+__all__ = ["corr", "corr_1d", "patchify"]

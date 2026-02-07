@@ -45,6 +45,7 @@ from dpvo.config import cfg
 from dpvo.deio import DEIO
 from dpvo.event import (
     compute_remap,
+    compute_stereo_rectification,
     to_voxel_grid,
     voxel_to_img,
 )
@@ -59,7 +60,8 @@ from dpvo.utils import Timer
 
 
 def ev_generator(
-    path, camera_name, period, t_limits=(None, None), scale=1.0, bins=5, stride=1
+    path, camera_name, period, t_limits=(None, None), scale=1.0, bins=5, stride=1,
+    stereo_rect_map=None, stereo_intrinsics=None,
 ):
     f = h5py.File(path, "r")
     camera_model = f.get(f"{camera_name}/calib/camera_model")[()]
@@ -75,15 +77,21 @@ def ev_generator(
     p = f.get(f"{camera_name}/p")
     ms_map = f.get(f"{camera_name}/ms_map_idx")[()]
 
-    K = np.array(
-        [
-            [intrinsics[0], 0, intrinsics[2]],
-            [0, intrinsics[1], intrinsics[3]],
-            [0, 0, 1],
-        ]
-    )
-    K_new, rect_map = compute_remap(K, distortion_coeffs, W, H)
-    intrinsics_new = np.array([K_new[0, 0], K_new[1, 1], K_new[0, 2], K_new[1, 2]])
+    if stereo_rect_map is not None and stereo_intrinsics is not None:
+        rect_map = stereo_rect_map
+        intrinsics_new = stereo_intrinsics
+        print(f"[ev_generator] Using STEREO-RECTIFIED maps for {camera_name}")
+    else:
+        K = np.array(
+            [
+                [intrinsics[0], 0, intrinsics[2]],
+                [0, intrinsics[1], intrinsics[3]],
+                [0, 0, 1],
+            ]
+        )
+        K_new, rect_map = compute_remap(K, distortion_coeffs, W, H)
+        intrinsics_new = np.array([K_new[0, 0], K_new[1, 1], K_new[0, 2], K_new[1, 2]])
+
     duration = (t[-1] - t[0]) / 1e6
 
     N1, N2 = t_limits
@@ -135,17 +143,28 @@ def ev_generator(
 
 
 def read_extrinsic_cam(path, camera_name, camera2_name):
+    """
+    Read stereo extrinsic: T_right_to_left (transform from right camera to left camera).
+
+    The CUDA BA code expects T_right_to_left for correct stereo disparity computation.
+    """
     with h5py.File(path, "r") as h5:
         T_camera = h5[f"{camera_name}/calib/T_to_prophesee_left"][()]
         T_camera2 = h5[f"{camera2_name}/calib/T_to_prophesee_left"][()]
 
+    # T_camera2_to_camera = T_right_to_left
     T_camera2_to_camera = T_camera @ np.linalg.inv(T_camera2)
+
     # convert to [x, y, z, qx, qy, qz, qw]
     r = R.from_matrix(T_camera2_to_camera[:3, :3])
     q = r.as_quat()
-    T_camera2_to_camera = np.hstack((T_camera2_to_camera[:3, 3], q[[0, 1, 2, 3]]))
+    extrinsic = np.hstack((T_camera2_to_camera[:3, 3], q))
 
-    return T_camera2_to_camera
+    # Print baseline for verification
+    baseline = np.linalg.norm(T_camera2_to_camera[:3, 3])
+    print(f"[Stereo Extrinsic] T_right_to_left: t={T_camera2_to_camera[:3, 3]}, baseline={baseline:.4f}m")
+
+    return extrinsic
 
 
 def read_imu(path, imu_name):
@@ -196,6 +215,9 @@ def main():
     parser.add_argument("--clahe", action="store_true")  # wont work
     parser.add_argument("--save_point_cloud", action="store_true")
     parser.add_argument("--save_matches", action="store_true")
+    parser.add_argument("--stereo_rectify", action="store_true",
+                        help="Enable stereo rectification (aligns epipolar lines horizontally)")
+    parser.add_argument("--imu_params", nargs='*', type=float, default=[0.16, 0.05, 0.003, 4.0e-5], help="IMU parameters: [accel_noise, gyro_noise, accel_bias_rw, gyro_bias_rw]")
  # Live trajectory visualization arguments
     parser.add_argument("--live", action="store_true", help="Enable live trajectory visualization")
     parser.add_argument("--refresh_rate", type=float, default=2.0, help="Live plot refresh rate in seconds")
@@ -437,9 +459,20 @@ def main():
             resolution = f.get(f"{args.camera}/calib/resolution")[()] * args.scale
             H, W = int(resolution[1]), int(resolution[0])
             bins = 5
-        extrinsics = read_extrinsic_cam(
-            args.data_h5, args.camera, args.camera.replace("left", "right")
-        )
+
+        camera_right = args.camera.replace("left", "right")
+
+        # --- stereo rectification or standard undistortion ---
+        stereo = None
+        if args.stereo_rectify:
+            stereo = compute_stereo_rectification(
+                args.data_h5, args.camera, camera_right, args.scale
+            )
+            extrinsics = stereo["extrinsic"]
+        else:
+            extrinsics = read_extrinsic_cam(
+                args.data_h5, args.camera, camera_right
+            )
 
         slam = DEIO(
             cfg,
@@ -453,12 +486,17 @@ def main():
         )
 
         slam.Ti1c = read_extrinsic_imu(args.data_h5, args.imu, args.camera)
+        if args.stereo_rectify:
+            R1_homo = np.eye(4)
+            R1_homo[:3, :3] = stereo["R1"]
+            slam.Ti1c = R1_homo @ slam.Ti1c
+            print(f"[Stereo Rectify] Updated IMU-to-camera extrinsic with R1")
         slam.Tbc = gtsam.Pose3(slam.Ti1c)
-        slam.state.set_imu_params([0.16, 0.05, 0.006, 8.0e-5])
+        #make imu params such that it is an argument to be passed
+        slam.state.set_imu_params(args.imu_params)
         slam.all_imu = read_imu(args.data_h5, args.imu)
 
-        generator1 = pgenerator(
-            ev_generator,
+        gen_kwargs_left = dict(
             path=args.data_h5,
             camera_name=args.camera,
             period=args.period,
@@ -466,19 +504,24 @@ def main():
             scale=args.scale,
             bins=bins,
             stride=args.stride,
-            size=10,
         )
-        generator2 = pgenerator(
-            ev_generator,
+        gen_kwargs_right = dict(
             path=args.data_h5,
-            camera_name=args.camera.replace("left", "right"),
+            camera_name=camera_right,
             period=args.period,
             t_limits=(args.start, args.stop),
             scale=args.scale,
             bins=bins,
             stride=args.stride,
-            size=10,
         )
+        if stereo is not None:
+            gen_kwargs_left["stereo_rect_map"] = stereo["rect_map_left"]
+            gen_kwargs_left["stereo_intrinsics"] = stereo["intrinsics_left"]
+            gen_kwargs_right["stereo_rect_map"] = stereo["rect_map_right"]
+            gen_kwargs_right["stereo_intrinsics"] = stereo["intrinsics_right"]
+
+        generator1 = pgenerator(ev_generator, **gen_kwargs_left, size=10)
+        generator2 = pgenerator(ev_generator, **gen_kwargs_right, size=10)
 
         for i, ((t1, voxel1, intrinsics1), (t2, voxel2, intrinsics2)) in enumerate(
             zip(generator1, generator2, strict=False)

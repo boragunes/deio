@@ -50,4 +50,11 @@ _C.VI_INIT_NORM = 0
 _C.VI_WARM_UP_N = 6
 _C.VI_WARM_UP_T = 0
 
+# Stereo line search mode for stereo correlation:
+#   "off"  — full 2D correlation (default, no epipolar constraint)
+#   "mask" — compute full 2D correlation then mask to horizontal center row
+#   "1d"   — efficient 1D CUDA kernel, computes only the horizontal strip
+# Backward compat: True → "mask", False → "off"
+_C.STEREO_LINE_SEARCH = "off"
+
 cfg = _C

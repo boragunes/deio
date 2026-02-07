@@ -31,21 +31,24 @@ class MultiSensorState:
         self.set_imu_params()
 
     def set_imu_params(self, noise=None):
-        # default
-        accel_noise_sigma = 0.0
-        gyro_noise_sigma = 0.0
-        accel_bias_rw_sigma = 0.0
-        gyro_bias_rw_sigma = 0.0
+        # STEREO FIX: Default to reasonable non-zero IMU noise values
+        # Zero covariances cause numerical issues and divergence
+        # These are typical values for consumer-grade IMUs
+        accel_noise_sigma = 0.1      # m/s^2/sqrt(Hz)
+        gyro_noise_sigma = 0.01      # rad/s/sqrt(Hz)
+        accel_bias_rw_sigma = 0.001  # m/s^3/sqrt(Hz)
+        gyro_bias_rw_sigma = 0.0001  # rad/s^2/sqrt(Hz)
 
         if noise is not None:
-            accel_noise_sigma = noise[0]
-            gyro_noise_sigma = noise[1]
-            accel_bias_rw_sigma = noise[2]
-            gyro_bias_rw_sigma = noise[3]
+            accel_noise_sigma = noise[0] if noise[0] > 0 else accel_noise_sigma
+            gyro_noise_sigma = noise[1] if noise[1] > 0 else gyro_noise_sigma
+            accel_bias_rw_sigma = noise[2] if noise[2] > 0 else accel_bias_rw_sigma
+            gyro_bias_rw_sigma = noise[3] if noise[3] > 0 else gyro_bias_rw_sigma
 
         measured_acc_cov = np.eye(3, 3) * math.pow(accel_noise_sigma, 2)
         measured_omega_cov = np.eye(3, 3) * math.pow(gyro_noise_sigma, 2)
-        integration_error_cov = np.eye(3, 3) * 0e-8
+        # STEREO FIX: Use small non-zero integration error to prevent numerical issues
+        integration_error_cov = np.eye(3, 3) * 1e-8
         bias_acc_cov = np.eye(3, 3) * math.pow(accel_bias_rw_sigma, 2)
         bias_omega_cov = np.eye(3, 3) * math.pow(gyro_bias_rw_sigma, 2)
 

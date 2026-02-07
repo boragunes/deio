@@ -526,7 +526,7 @@ __global__ void reprojection_residuals_and_hessian(
 
       // TO DO : change this boundary conditions with a proper loss function
       const bool in_bounds_s = (sqrt(rx_s*rx_s + ry_s*ry_s) < 128) && (Z_s > 0.2) &&
-        (x1_s > -64) && (y1_s > -64) && (x1_s < 2*cx + 64) && (y1_s < 2*cy + 64);
+        (x1_s > -64) && (y1_s > -64) && (x1_s < 2*cx_s + 64) && (y1_s < 2*cy_s + 64);
 
       const float mask_s = in_bounds_s ? 1.0 : 0.0;
 

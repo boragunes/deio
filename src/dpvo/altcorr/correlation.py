@@ -73,3 +73,39 @@ def patchify(net, coords, radius, mode="bilinear"):
 
 def corr(fmap1, fmap2, coords, ii, jj, radius=1, dropout=1):
     return CorrLayer.apply(fmap1, fmap2, coords, ii, jj, radius, dropout)
+
+
+class CorrLayer1D(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, fmap1, fmap2, coords, ii, jj, radius, dropout):
+        """1D horizontal correlation (for stereo epipolar line search)"""
+        ctx.save_for_backward(fmap1, fmap2, coords, ii, jj)
+        ctx.radius = radius
+        ctx.dropout = dropout
+        (corr,) = cuda_corr.forward_1d(fmap1, fmap2, coords, ii, jj, radius)
+
+        return corr
+
+    @staticmethod
+    def backward(ctx, grad):
+        """backward 1D correlation"""
+        fmap1, fmap2, coords, ii, jj = ctx.saved_tensors
+
+        if ctx.dropout < 1:
+            perm = torch.rand(len(ii), device="cuda") < ctx.dropout
+            coords = coords[:, perm]
+            grad = grad[:, perm]
+            ii = ii[perm]
+            jj = jj[perm]
+
+        fmap1_grad, fmap2_grad = cuda_corr.backward_1d(
+            fmap1, fmap2, coords, ii, jj, grad, ctx.radius
+        )
+
+        return fmap1_grad, fmap2_grad, None, None, None, None, None
+
+
+def corr_1d(fmap1, fmap2, coords, ii, jj, radius=1, dropout=1):
+    """1D horizontal correlation — computes only along the epipolar line.
+    Returns shape [B, M, 2R+1, H, W] (no y-offset dimension)."""
+    return CorrLayer1D.apply(fmap1, fmap2, coords, ii, jj, radius, dropout)

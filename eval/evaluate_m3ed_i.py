@@ -19,6 +19,7 @@ from tqdm import tqdm
 
 from dpvo.config import cfg
 from dpvo.dvio import DVIO
+from dpvo.event import compute_stereo_rectification
 from dpvo.parallel import pgenerator
 from dpvo.plot_utils import (
     plot_trajectory,
@@ -30,7 +31,8 @@ from dpvo.utils import Timer
 
 
 def rgb_generator(
-    path, camera_name, start=None, stop=None, stride=1, clahe=False, scale=1.0
+    path, camera_name, start=None, stop=None, stride=1, clahe=False, scale=1.0,
+    stereo_mapx=None, stereo_mapy=None, stereo_intrinsics=None,
 ):
     f = h5py.File(path, "r")
     camera_model = f.get(f"{camera_name}/calib/camera_model")[()]
@@ -43,18 +45,24 @@ def rgb_generator(
     data = f.get(f"{camera_name}/data")
     ts = f.get(f"{'/'.join(camera_name.split('/')[:-1])}/ts")[...] / 1e6
 
-    K = np.array(
-        [
-            [intrinsics[0], 0, intrinsics[2]],
-            [0, intrinsics[1], intrinsics[3]],
-            [0, 0, 1],
-        ]
-    )
-    K_new, _ = cv2.getOptimalNewCameraMatrix(K, distortion_coeffs, (W, H), 0, (W, H))
-    intrinsics_new = np.array([K_new[0, 0], K_new[1, 1], K_new[0, 2], K_new[1, 2]])
-    mapx, mapy = cv2.initUndistortRectifyMap(
-        K, distortion_coeffs, None, K_new, (W, H), cv2.CV_32FC1
-    )
+    if stereo_mapx is not None and stereo_mapy is not None and stereo_intrinsics is not None:
+        mapx = stereo_mapx
+        mapy = stereo_mapy
+        intrinsics_new = stereo_intrinsics
+        print(f"[rgb_generator] Using STEREO-RECTIFIED maps for {camera_name}")
+    else:
+        K = np.array(
+            [
+                [intrinsics[0], 0, intrinsics[2]],
+                [0, intrinsics[1], intrinsics[3]],
+                [0, 0, 1],
+            ]
+        )
+        K_new, _ = cv2.getOptimalNewCameraMatrix(K, distortion_coeffs, (W, H), 0, (W, H))
+        intrinsics_new = np.array([K_new[0, 0], K_new[1, 1], K_new[0, 2], K_new[1, 2]])
+        mapx, mapy = cv2.initUndistortRectifyMap(
+            K, distortion_coeffs, None, K_new, (W, H), cv2.CV_32FC1
+        )
 
     if clahe:
         clahe = cv2.createCLAHE(clipLimit=10.0, tileGridSize=(8, 8))
@@ -144,6 +152,8 @@ def main():
     parser.add_argument("--save_matches", action="store_true")
     parser.add_argument("--stride", type=int, default=2)
     parser.add_argument("--timeit-file", type=str, default=None)
+    parser.add_argument("--stereo_rectify", action="store_true",
+                        help="Enable stereo rectification (aligns epipolar lines horizontally)")
 
     args = parser.parse_args()
 
@@ -165,9 +175,19 @@ def main():
             resolution = f.get(f"{args.camera}/calib/resolution")[()] * args.scale
             H, W = int(resolution[1]), int(resolution[0])
 
-        extrinsics = read_extrinsic_cam(
-            args.data_h5, args.camera, args.camera.replace("left", "right")
-        )
+        camera_right = args.camera.replace("left", "right")
+
+        # --- stereo rectification or standard undistortion ---
+        stereo = None
+        if args.stereo_rectify:
+            stereo = compute_stereo_rectification(
+                args.data_h5, args.camera, camera_right, args.scale
+            )
+            extrinsics = stereo["extrinsic"]
+        else:
+            extrinsics = read_extrinsic_cam(
+                args.data_h5, args.camera, camera_right
+            )
 
         slam = DVIO(
             cfg,
@@ -180,12 +200,16 @@ def main():
             timing_file=args.timeit_file,
         )
         slam.Ti1c = read_extrinsic_imu(args.data_h5, args.imu, args.camera)
+        if args.stereo_rectify:
+            R1_homo = np.eye(4)
+            R1_homo[:3, :3] = stereo["R1"]
+            slam.Ti1c = R1_homo @ slam.Ti1c
+            print(f"[Stereo Rectify] Updated IMU-to-camera extrinsic with R1")
         slam.Tbc = gtsam.Pose3(slam.Ti1c)
         slam.state.set_imu_params([0.16, 0.05, 0.003, 4.0e-5])
         slam.all_imu = read_imu(args.data_h5, args.imu)
 
-        generator1 = pgenerator(
-            rgb_generator,
+        gen_kwargs_left = dict(
             path=args.data_h5,
             camera_name=args.camera,
             start=args.start,
@@ -194,16 +218,26 @@ def main():
             scale=args.scale,
             clahe=args.clahe,
         )
-        generator2 = pgenerator(
-            rgb_generator,
+        gen_kwargs_right = dict(
             path=args.data_h5,
-            camera_name=args.camera.replace("left", "right"),
+            camera_name=camera_right,
             start=args.start,
             stop=args.stop,
             stride=args.stride,
             scale=args.scale,
             clahe=args.clahe,
         )
+        if stereo is not None:
+            gen_kwargs_left["stereo_mapx"] = stereo["mapx_left"]
+            gen_kwargs_left["stereo_mapy"] = stereo["mapy_left"]
+            gen_kwargs_left["stereo_intrinsics"] = stereo["intrinsics_left"]
+            gen_kwargs_right["stereo_mapx"] = stereo["mapx_right"]
+            gen_kwargs_right["stereo_mapy"] = stereo["mapy_right"]
+            gen_kwargs_right["stereo_intrinsics"] = stereo["intrinsics_right"]
+
+        generator1 = pgenerator(rgb_generator, **gen_kwargs_left)
+        generator2 = pgenerator(rgb_generator, **gen_kwargs_right)
+
         for i, ((t1, image1, intrinsics1), (t2, image2, intrinsics2)) in enumerate(
             zip(generator1, generator2, strict=False)
         ):

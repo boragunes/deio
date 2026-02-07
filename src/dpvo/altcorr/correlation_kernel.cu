@@ -1,5 +1,5 @@
 #include <torch/extension.h>
-#include <THC/THCAtomics.cuh>
+#include <ATen/cuda/Atomic.cuh>
 #include <vector>
 #include <iostream>
 
@@ -78,6 +78,118 @@ __global__ void patchify_backward_kernel(int R,
     }
   }
 }
+
+template <typename scalar_t>
+__global__ void corr_forward_kernel_1d(int R,
+    const torch::PackedTensorAccessor32<scalar_t,5,torch::RestrictPtrTraits> fmap1,
+    const torch::PackedTensorAccessor32<scalar_t,5,torch::RestrictPtrTraits> fmap2,
+    const torch::PackedTensorAccessor32<float,5,torch::RestrictPtrTraits> coords,
+    const torch::PackedTensorAccessor32<long,1,torch::RestrictPtrTraits> us,
+    const torch::PackedTensorAccessor32<long,1,torch::RestrictPtrTraits> vs,
+    torch::PackedTensorAccessor32<scalar_t,6,torch::RestrictPtrTraits> corr)
+{
+  // 1D horizontal correlation: only 2 vertical samples (for bilinear), full horizontal range
+  const int Dx = 2*R + 2;  // horizontal diameter (for bilinear interpolation)
+  const int Dy = 2;         // vertical: just floor(y) and floor(y)+1
+
+  const int B = coords.size(0);
+  const int M = coords.size(1);
+  const int H = coords.size(3);
+  const int W = coords.size(4);
+
+  const int C = fmap1.size(2);
+  const int H2 = fmap2.size(3);
+  const int W2 = fmap2.size(4);
+
+  int n = blockIdx.x * blockDim.x + threadIdx.x;
+
+  if (n < B * M * H * W * Dx * Dy) {
+    const int jj = n % Dx; n /= Dx;   // horizontal offset: 0..Dx-1
+    const int ii = n % Dy; n /= Dy;   // vertical offset: 0 or 1 (bilinear only)
+    const int j0 = n % W; n /= W;
+    const int i0 = n % H; n /= H;
+    const int  m = n % M; n /= M;
+
+    const int ix = us[m];
+    const int jx = vs[m];
+
+    const float x = coords[n][m][0][i0][j0];
+    const float y = coords[n][m][1][i0][j0];
+
+    const int i1 = static_cast<int>(floor(y)) + ii;          // just floor(y) or floor(y)+1
+    const int j1 = static_cast<int>(floor(x)) + (jj - R);    // full horizontal search range
+
+    scalar_t s = 0;
+    if (within_bounds(i1, j1, H2, W2)) {
+
+      #pragma unroll 8
+      for (int i=0; i<C; i+=8) {
+        scalar_t f1[8]; for (int j=0; j<8; j++) f1[j] = fmap1[n][ix][i+j][i0][j0];
+        scalar_t f2[8]; for (int j=0; j<8; j++) f2[j] = fmap2[n][jx][i+j][i1][j1];
+
+        #pragma unroll
+        for (int j=0; j<8; j++) s += f1[j] * f2[j];
+      }
+    }
+
+    corr[n][m][ii][jj][i0][j0] = s;
+  }
+}
+
+
+template <typename scalar_t>
+__global__ void corr_backward_kernel_1d(int R,
+    const torch::PackedTensorAccessor32<scalar_t,5,torch::RestrictPtrTraits> fmap1,
+    const torch::PackedTensorAccessor32<scalar_t,5,torch::RestrictPtrTraits> fmap2,
+    const torch::PackedTensorAccessor32<float,5,torch::RestrictPtrTraits> coords,
+    const torch::PackedTensorAccessor32<long,1,torch::RestrictPtrTraits> us,
+    const torch::PackedTensorAccessor32<long,1,torch::RestrictPtrTraits> vs,
+    const torch::PackedTensorAccessor32<float,6,torch::RestrictPtrTraits> corr_grad,
+    torch::PackedTensorAccessor32<scalar_t,5,torch::RestrictPtrTraits> fmap1_grad,
+    torch::PackedTensorAccessor32<scalar_t,5,torch::RestrictPtrTraits> fmap2_grad)
+{
+  const int Dx = 2*R + 2;
+  const int Dy = 2;
+
+  const int B = coords.size(0);
+  const int M = coords.size(1);
+  const int H = coords.size(3);
+  const int W = coords.size(4);
+
+  const int C = fmap1.size(2);
+  const int H2 = fmap2.size(3);
+  const int W2 = fmap2.size(4);
+
+  int n = blockIdx.x * blockDim.x + threadIdx.x;
+
+  if (n < B * M * H * W * Dx * Dy) {
+    const int jj = n % Dx; n /= Dx;
+    const int ii = n % Dy; n /= Dy;
+    const int j0 = n % W; n /= W;
+    const int i0 = n % H; n /= H;
+    const int  m = n % M; n /= M;
+
+    const int ix = us[m];
+    const int jx = vs[m];
+
+    const float x = coords[n][m][0][i0][j0];
+    const float y = coords[n][m][1][i0][j0];
+
+    const int i1 = static_cast<int>(floor(y)) + ii;
+    const int j1 = static_cast<int>(floor(x)) + (jj - R);
+
+    const scalar_t g = (scalar_t) corr_grad[n][m][ii][jj][i0][j0];
+
+    if (within_bounds(i1, j1, H2, W2)) {
+      #pragma unroll 32
+      for (int i=0; i<C; i++) {
+        atomicAdd(&fmap1_grad[n][ix][i][i0][j0], g * fmap2[n][jx][i][i1][j1]);
+        atomicAdd(&fmap2_grad[n][jx][i][i1][j1], g * fmap1[n][ix][i][i0][j0]);
+      }
+    }
+  }
+}
+
 
 template <typename scalar_t>
 __global__ void corr_forward_kernel(int R,
@@ -284,6 +396,113 @@ std::vector<torch::Tensor> corr_cuda_backward(
 
   return {fmap1_grad, fmap2_grad};
 }
+
+
+std::vector<torch::Tensor> corr_cuda_forward_1d(
+  torch::Tensor fmap1,
+  torch::Tensor fmap2,
+  torch::Tensor coords,
+  torch::Tensor ii,
+  torch::Tensor jj,
+  int radius)
+{
+  const int B = coords.size(0);
+  const int M = coords.size(1);
+
+  const int H = coords.size(3);
+  const int W = coords.size(4);
+  const int Dx = 2 * radius + 2;  // horizontal (for bilinear)
+  const int Dy = 2;               // vertical: just 2 rows for bilinear
+
+  auto opts = fmap1.options();
+  auto corr = torch::empty({B, M, Dy, Dx, H, W}, opts);
+
+  AT_DISPATCH_FLOATING_TYPES_AND_HALF(fmap1.scalar_type(), "corr_forward_kernel_1d", ([&] {
+      corr_forward_kernel_1d<scalar_t><<<BLOCKS(B * M * H * W * Dx * Dy), THREADS>>>(radius,
+        fmap1.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+        fmap2.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+        coords.packed_accessor32<float,5,torch::RestrictPtrTraits>(),
+        ii.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
+        jj.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
+        corr.packed_accessor32<scalar_t,6,torch::RestrictPtrTraits>());
+  }));
+
+  // Bilinear interpolation
+  // corr shape: [B, M, 2, Dx, H, W]  (dim2=vertical{0,1}, dim3=horizontal)
+  torch::Tensor x = coords.index({Slice(), Slice(), 0, None, None});
+  torch::Tensor y = coords.index({Slice(), Slice(), 1, None, None});
+  torch::Tensor dx = x - x.floor(); dx = dx.to(fmap1.dtype());
+  torch::Tensor dy = y - y.floor(); dy = dy.to(fmap2.dtype());
+
+  // Vertical bilinear (2 rows → 1): corr[:,:,0,:,:,:] and corr[:,:,1,:,:,:]
+  // Horizontal bilinear (Dx → Dx-1 = 2R+1): corr[:,:,:,0:-1,:,:] and corr[:,:,:,1:,:,:]
+  torch::Tensor out;
+  out  = (1 - dx) * (1 - dy) * corr.index({Slice(), Slice(), Slice(0, 1), Slice(0, Dx-1)});
+  out +=     (dx) * (1 - dy) * corr.index({Slice(), Slice(), Slice(0, 1), Slice(1, Dx)});
+  out += (1 - dx) *     (dy) * corr.index({Slice(), Slice(), Slice(1, 2), Slice(0, Dx-1)});
+  out +=     (dx) *     (dy) * corr.index({Slice(), Slice(), Slice(1, 2), Slice(1, Dx)});
+
+  // out shape: [B, M, 1, 2R+1, H, W]
+  // Squeeze vertical dim and return [B, M, 2R+1, H, W]
+  return { out.squeeze(2) };
+}
+
+
+std::vector<torch::Tensor> corr_cuda_backward_1d(
+  torch::Tensor fmap1,
+  torch::Tensor fmap2,
+  torch::Tensor coords,
+  torch::Tensor ii,
+  torch::Tensor jj,
+  torch::Tensor grad,
+  int radius)
+{
+  const int B = coords.size(0);
+  const int M = coords.size(1);
+
+  const int H = coords.size(3);
+  const int W = coords.size(4);
+  const int Dx = 2 * radius + 2;
+  const int Dy = 2;
+
+  // grad shape: [B, M, 2R+1, H, W] — unsqueeze to [B, M, 1, 2R+1, H, W]
+  grad = grad.unsqueeze(2);
+
+  torch::Tensor x = coords.index({Slice(), Slice(), 0, None, None});
+  torch::Tensor y = coords.index({Slice(), Slice(), 1, None, None});
+  torch::Tensor dx = x - x.floor();
+  torch::Tensor dy = y - y.floor();
+
+  // Distribute gradient through bilinear interpolation back to [B, M, Dy, Dx, H, W]
+  torch::Tensor g1 = torch::zeros({B, M, Dy, Dx, H, W}, grad.options());
+  torch::Tensor g2 = torch::zeros({B, M, Dy, Dx, H, W}, grad.options());
+  torch::Tensor g3 = torch::zeros({B, M, Dy, Dx, H, W}, grad.options());
+  torch::Tensor g4 = torch::zeros({B, M, Dy, Dx, H, W}, grad.options());
+
+  g1.index_put_({Slice(), Slice(), Slice(0, 1), Slice(0, Dx-1)}, (1 - dx) * (1 - dy) * grad);
+  g2.index_put_({Slice(), Slice(), Slice(0, 1), Slice(1, Dx)},       (dx) * (1 - dy) * grad);
+  g3.index_put_({Slice(), Slice(), Slice(1, 2), Slice(0, Dx-1)}, (1 - dx) *     (dy) * grad);
+  g4.index_put_({Slice(), Slice(), Slice(1, 2), Slice(1, Dx)},       (dx) *     (dy) * grad);
+
+  torch::Tensor corr_grad = g1 + g2 + g3 + g4;
+  auto fmap1_grad = torch::zeros_like(fmap1);
+  auto fmap2_grad = torch::zeros_like(fmap2);
+
+  AT_DISPATCH_FLOATING_TYPES_AND_HALF(fmap1.scalar_type(), "corr_backward_kernel_1d", ([&] {
+    corr_backward_kernel_1d<scalar_t><<<BLOCKS(B * M * H * W * Dx * Dy), THREADS>>>(radius,
+      fmap1.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+      fmap2.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+      coords.packed_accessor32<float,5,torch::RestrictPtrTraits>(),
+      ii.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
+      jj.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
+      corr_grad.packed_accessor32<float,6,torch::RestrictPtrTraits>(),
+      fmap1_grad.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+      fmap2_grad.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>());
+  }));
+
+  return {fmap1_grad, fmap2_grad};
+}
+
 
 std::vector<torch::Tensor> patchify_cuda_forward(
   torch::Tensor net, torch::Tensor coords, int radius)

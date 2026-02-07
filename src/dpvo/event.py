@@ -1,8 +1,10 @@
 import math
 
 import cv2
+import h5py
 import numpy as np
 from numba import cuda, jit
+from scipy.spatial.transform import Rotation
 
 
 def compute_remap(K, distortion, W, H):
@@ -29,6 +31,131 @@ def compute_remap(K, distortion, W, H):
     rectify_map[mask] = -1
 
     return K, rectify_map
+
+
+def _build_event_rect_map(K, distortion, R_rect, P_rect, W, H):
+    """Build an event rectification lookup table [H, W, 2] using a stereo
+    rectification rotation R_rect and projection matrix P_rect from
+    cv2.stereoRectify.  Same idea as compute_remap but with R != I."""
+    coords = (
+        np.stack(np.meshgrid(np.arange(W), np.arange(H)))
+        .reshape((2, -1))
+        .astype("float32")
+    )
+    term_criteria = (cv2.TERM_CRITERIA_MAX_ITER | cv2.TERM_CRITERIA_EPS, 100, 0.001)
+    points = cv2.undistortPointsIter(
+        coords, K, distortion, R_rect, P_rect[:3, :3], criteria=term_criteria
+    )
+    rectify_map = points.reshape((H, W, 2))
+    mask = (
+        (rectify_map[..., 0] < 0)
+        | (rectify_map[..., 0] >= W - 1)
+        | (rectify_map[..., 1] < 0)
+        | (rectify_map[..., 1] >= H - 1)
+    )
+    rectify_map[mask] = -1
+    return rectify_map
+
+
+def compute_stereo_rectification(h5_path, camera_left, camera_right, scale=1.0):
+    """Compute stereo rectification maps for both event and RGB pipelines.
+
+    Args:
+        h5_path: path to M3ED HDF5 dataset
+        camera_left: HDF5 group, e.g. "/prophesee/left" or "/ovc/left"
+        camera_right: HDF5 group, e.g. "/prophesee/right" or "/ovc/right"
+        scale: resolution scale factor (applied to intrinsics & resolution)
+
+    Returns:
+        dict with keys:
+            rect_map_left, rect_map_right   — [H,W,2] event lookup tables
+            mapx_left, mapy_left            — float32 RGB remap arrays (left)
+            mapx_right, mapy_right          — float32 RGB remap arrays (right)
+            intrinsics_left, intrinsics_right — [fx, fy, cx, cy] numpy arrays
+            extrinsic  — (7,) [tx,ty,tz,qx,qy,qz,qw]  rectified T_right_to_left
+            R1         — (3,3) left rectification rotation (for IMU extrinsic update)
+    """
+    with h5py.File(h5_path, "r") as f:
+        # --- left camera calibration ---
+        intrinsics_l = f[f"{camera_left}/calib/intrinsics"][()].astype(np.float64) * scale
+        dist_l = f[f"{camera_left}/calib/distortion_coeffs"][()].astype(np.float64)
+        resolution_l = f[f"{camera_left}/calib/resolution"][()].astype(np.float64) * scale
+
+        # --- right camera calibration ---
+        intrinsics_r = f[f"{camera_right}/calib/intrinsics"][()].astype(np.float64) * scale
+        dist_r = f[f"{camera_right}/calib/distortion_coeffs"][()].astype(np.float64)
+
+        # --- extrinsics (both relative to prophesee_left reference frame) ---
+        T_left = f[f"{camera_left}/calib/T_to_prophesee_left"][()].astype(np.float64)
+        T_right = f[f"{camera_right}/calib/T_to_prophesee_left"][()].astype(np.float64)
+
+    H, W = int(resolution_l[1]), int(resolution_l[0])
+
+    K_left = np.array([
+        [intrinsics_l[0], 0, intrinsics_l[2]],
+        [0, intrinsics_l[1], intrinsics_l[3]],
+        [0, 0, 1],
+    ], dtype=np.float64)
+
+    K_right = np.array([
+        [intrinsics_r[0], 0, intrinsics_r[2]],
+        [0, intrinsics_r[1], intrinsics_r[3]],
+        [0, 0, 1],
+    ], dtype=np.float64)
+
+    # T_right_to_left  (right cam → left cam)
+    T_r2l = T_left @ np.linalg.inv(T_right)
+    # cv2.stereoRectify expects R, T from camera1 (left) → camera2 (right)
+    T_l2r = np.linalg.inv(T_r2l)
+    R_lr = T_l2r[:3, :3]
+    t_lr = T_l2r[:3, 3]
+
+    # --- stereo rectification ---
+    R1, R2, P1, P2, Q, roi1, roi2 = cv2.stereoRectify(
+        K_left, dist_l, K_right, dist_r,
+        (W, H), R_lr, t_lr, alpha=0,
+    )
+
+    # --- event rectification maps (same pattern as compute_remap) ---
+    rect_map_left = _build_event_rect_map(K_left, dist_l, R1, P1, W, H)
+    rect_map_right = _build_event_rect_map(K_right, dist_r, R2, P2, W, H)
+
+    # --- RGB rectification maps ---
+    mapx_left, mapy_left = cv2.initUndistortRectifyMap(
+        K_left, dist_l, R1, P1, (W, H), cv2.CV_32FC1,
+    )
+    mapx_right, mapy_right = cv2.initUndistortRectifyMap(
+        K_right, dist_r, R2, P2, (W, H), cv2.CV_32FC1,
+    )
+
+    # --- new intrinsics from projection matrices ---
+    intr_left = np.array([P1[0, 0], P1[1, 1], P1[0, 2], P1[1, 2]])
+    intr_right = np.array([P2[0, 0], P2[1, 1], P2[0, 2], P2[1, 2]])
+
+    # --- rectified stereo extrinsic (pure horizontal baseline) ---
+    baseline = -P2[0, 3] / P2[0, 0]  # P2[0,3] = -fx * baseline
+    extrinsic = np.array([baseline, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+    print(f"[Stereo Rectify] baseline={baseline:.6f}m  "
+          f"fx_left={P1[0,0]:.1f}  fx_right={P2[0,0]:.1f}")
+    print(f"[Stereo Rectify] R1 rotation angle: "
+          f"{np.degrees(np.linalg.norm(cv2.Rodrigues(R1)[0])):.3f} deg")
+    print(f"[Stereo Rectify] R2 rotation angle: "
+          f"{np.degrees(np.linalg.norm(cv2.Rodrigues(R2)[0])):.3f} deg")
+    print(f"[Stereo Rectify] rectified extrinsic (T_right_to_left): {extrinsic[:3]}")
+
+    return {
+        "rect_map_left": rect_map_left,
+        "rect_map_right": rect_map_right,
+        "mapx_left": mapx_left,
+        "mapy_left": mapy_left,
+        "mapx_right": mapx_right,
+        "mapy_right": mapy_right,
+        "intrinsics_left": intr_left,
+        "intrinsics_right": intr_right,
+        "extrinsic": extrinsic,
+        "R1": R1,
+    }
 
 
 def voxel_to_img(voxel):
